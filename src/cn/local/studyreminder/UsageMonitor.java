@@ -24,7 +24,10 @@ import java.util.Set;
 
 public final class UsageMonitor extends Service {
     private static final long POLL_INTERVAL = 2500;
+    static final String REQUESTED = "monitorRequested";
     static boolean running;
+    static long lastSuccessfulSample;
+    static boolean queryUnavailable;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -81,13 +84,16 @@ public final class UsageMonitor extends Service {
         startForeground(10, Reminders.notification(this, Reminders.STATUS, "App 使用提醒已开启",
                 "点此管理计时规则").setOngoing(true).build());
         running = true;
+        lastSuccessfulSample = 0;
+        queryUnavailable = false;
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!Reminders.hasUsageAccess(this)) {
+        if (BackupFlow.restoring || prefs.contains(BackupData.PENDING) || !Reminders.hasUsageAccess(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
+        prefs.edit().putBoolean(REQUESTED, true).apply();
         refresh();
         return START_STICKY;
     }
@@ -115,7 +121,7 @@ public final class UsageMonitor extends Service {
     }
 
     private void sample() {
-        if (!Reminders.hasUsageAccess(this)) {
+        if (BackupFlow.restoring || prefs.contains(BackupData.PENDING) || !Reminders.hasUsageAccess(this)) {
             stopSelf();
             return;
         }
@@ -141,8 +147,12 @@ public final class UsageMonitor extends Service {
         EntertainmentProgress progress = members.isEmpty() ? null : EntertainmentGroup.progress(prefs, wall);
         long previousUsed = progress == null ? 0 : progress.used;
         boolean groupReminder = false;
-        readForeground(now, canInterrupt() ? progress : null, members);
+        boolean observed = readForeground(now, canInterrupt() ? progress : null, members);
         StudyTimer.advanceIfDue(this);
+        if (!observed) {
+            schedulePoll();
+            return;
+        }
         if (!canInterrupt()) {
             resetSession();
         } else if (members.contains(foreground)) {
@@ -154,11 +164,23 @@ public final class UsageMonitor extends Service {
         if (progress != null && (previousUsed != progress.used || groupReminder)) {
             EntertainmentGroup.saveProgress(prefs, progress);
         }
+        schedulePoll();
+    }
+
+    private void schedulePoll() {
         handler.removeCallbacks(poll);
         handler.postDelayed(poll, POLL_INTERVAL);
     }
 
-    private void readForeground(StatsTimeline.Moment now, EntertainmentProgress progress, Set<String> members) {
+    private UsageEvents queryEvents(long from, long until) {
+        try {
+            return getSystemService(UsageStatsManager.class).queryEvents(from, until);
+        } catch (SecurityException revoked) {
+            return null;
+        }
+    }
+
+    private boolean readForeground(StatsTimeline.Moment now, EntertainmentProgress progress, Set<String> members) {
         long wall = now.wall;
         long end = wall - 750;
         if (cursor == 0 || cursor > end) {
@@ -167,19 +189,21 @@ public final class UsageMonitor extends Service {
             resetSession();
             cursor = end - 5 * 60000L;
         }
-        UsageEvents events;
-        try {
-            events = getSystemService(UsageStatsManager.class).queryEvents(cursor, end);
-        } catch (SecurityException revoked) {
-            events = null;
-        }
+        UsageEvents events = queryEvents(cursor, end);
         if (events == null) {
+            queryUnavailable = true;
             groupFrom = wall;
             statsFrom = wall;
             statsForegroundKnown = false;
+            cursor = 0;
+            foreground = null;
+            lastResumed = null;
+            resetSession();
             StatsTracker.get(this).recordObservation(now, java.util.Collections.emptyList());
-            return;
+            return false;
         }
+        queryUnavailable = false;
+        lastSuccessfulSample = wall;
         boolean unlocked = isUnlocked();
         if (!unlocked) {
             statsFrom = wall;
@@ -215,6 +239,7 @@ public final class UsageMonitor extends Service {
         }
         if (unlocked) addObservation(observed, now, segment, end);
         StatsTracker.get(this).recordObservation(now, observed);
+        return true;
     }
 
     private void addObservation(List<StatsTimeline.Span> observed, StatsTimeline.Moment now,
@@ -296,9 +321,8 @@ public final class UsageMonitor extends Service {
 
     private boolean stillInForeground(String source) {
         long end = System.currentTimeMillis() + 1;
-        if (cursor >= end) return false;
-        UsageEvents latest = getSystemService(UsageStatsManager.class)
-                .queryEvents(cursor, end);
+        if (cursor >= end || !Reminders.hasUsageAccess(this)) return false;
+        UsageEvents latest = queryEvents(cursor, end);
         if (latest == null) return false;
         String currentActivity = activity;
         boolean active = true;

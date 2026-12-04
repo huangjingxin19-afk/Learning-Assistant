@@ -36,20 +36,30 @@ public final class FloatingStudyService extends Service {
     private static final String START_STUDY = "cn.local.studyreminder.START_FLOATING_STUDY_TIMER";
     private static final int NOTIFICATION_ID = 11;
     private static final int WIDTH_DP = 90;
+    private static final int HANDLE_WIDTH_DP = 38;
     private static final int HEIGHT_DP = 48;
+    private static final int EDGE_THRESHOLD_DP = 20;
+    private static final int EXPAND_MARGIN_DP = 24;
+    private static final String FLOATING_X = "floatingX";
+    private static final String FLOATING_Y = "floatingY";
+    private static final String FLOATING_EDGE = "floatingEdge";
+    private enum Edge { NONE, LEFT, RIGHT }
+
     static boolean running;
 
     private SharedPreferences prefs;
     private WindowManager windows;
     private WindowManager.LayoutParams position;
     private Button button;
+    private Edge edge;
     private final SharedPreferences.OnSharedPreferenceChangeListener changes = (settings, key) -> {
         if (StudyTimer.PHASE.equals(key)) displayPhase();
     };
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (STOP.equals(action) || !Settings.canDrawOverlays(this)) {
+        if (STOP.equals(action) || BackupFlow.restoring || Reminders.prefs(this).contains(BackupData.PENDING)
+                || !Settings.canDrawOverlays(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -100,27 +110,51 @@ public final class FloatingStudyService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
         position.gravity = Gravity.TOP | Gravity.LEFT;
         position.setTitle("Study Reminder floating button");
-        Point size = availableSize();
-        moveTo(prefs.getInt("floatingX", size.x - position.width - dp(8)),
-                prefs.getInt("floatingY", size.y / 3));
+        if (Build.VERSION.SDK_INT >= 30) {
+            position.setFitInsetsTypes(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            position.setFitInsetsIgnoringVisibility(true);
+        }
+        String savedEdge = prefs.getString(FLOATING_EDGE, "");
+        edge = Edge.LEFT.name().equals(savedEdge) ? Edge.LEFT
+                : Edge.RIGHT.name().equals(savedEdge) ? Edge.RIGHT : Edge.NONE;
 
         button = new Button(new ContextThemeWrapper(overlay, android.R.style.Theme_Material_Light_NoActionBar));
         button.setAllCaps(false);
         button.setTextColor(Color.WHITE);
-        button.setTextSize(14);
-        button.setPadding(dp(4), 0, dp(4), 0);
         button.setMinWidth(0);
         button.setMinHeight(0);
+        button.setGravity(Gravity.CENTER);
+        button.setOnClickListener(view -> {
+            if (edge == Edge.NONE) startStudy();
+            else expand();
+        });
+        button.setOnTouchListener(new Drag());
+        Point size = availableSize();
+        updateAppearance();
+        moveTo(prefs.getInt(FLOATING_X, size.x - position.width - dp(8)),
+                prefs.getInt(FLOATING_Y, size.y / 3));
+    }
+
+    private void updateAppearance() {
+        boolean expanded = edge == Edge.NONE;
+        button.setTextSize(expanded ? 14 : 22);
+        int padding = dp(expanded ? 4 : 0);
+        button.setPadding(padding, 0, padding, 0);
         GradientDrawable shape = new GradientDrawable();
         shape.setColor(0xff205e55);
-        shape.setCornerRadius(dp(24));
+        float left = edge == Edge.LEFT ? 0 : dp(24);
+        float right = edge == Edge.RIGHT ? 0 : dp(24);
+        shape.setCornerRadii(new float[]{left, left, right, right, right, right, left, left});
         button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44ffffff), shape, null));
-        button.setOnClickListener(view -> startStudy());
-        button.setOnTouchListener(new Drag());
+        button.setContentDescription(expanded ? null : "展开学习悬浮按钮");
         displayPhase();
     }
 
     private void displayPhase() {
+        if (edge != Edge.NONE) {
+            button.setText(edge == Edge.LEFT ? "›" : "‹");
+            return;
+        }
         int phase = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE);
         button.setText(phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中" : "开始学习");
     }
@@ -156,9 +190,45 @@ public final class FloatingStudyService extends Service {
 
     private void moveTo(int x, int y) {
         Point size = availableSize();
-        position.x = Math.max(0, Math.min(x, size.x - position.width));
-        position.y = Math.max(0, Math.min(y, size.y - position.height));
+        position.width = Math.min(dp(edge == Edge.NONE ? WIDTH_DP : HANDLE_WIDTH_DP), Math.max(1, size.x));
+        position.height = Math.min(dp(HEIGHT_DP), Math.max(1, size.y));
+        int lastX = size.x - position.width;
+        position.x = edge == Edge.LEFT ? 0 : clamp(edge == Edge.RIGHT ? lastX : x, lastX);
+        position.y = clamp(y, size.y - position.height);
         if (button != null && button.isAttachedToWindow()) windows.updateViewLayout(button, position);
+    }
+
+    private static int clamp(int value, int upper) {
+        return Math.max(0, Math.min(value, upper));
+    }
+
+    private void expand() {
+        Edge previous = edge;
+        edge = Edge.NONE;
+        updateAppearance();
+        int inset = dp(EXPAND_MARGIN_DP);
+        int x = previous == Edge.LEFT ? inset : availableSize().x - dp(WIDTH_DP) - inset;
+        moveTo(x, position.y);
+        savePosition();
+    }
+
+    private void finishDrag(int offsetX) {
+        if (edge == Edge.NONE) {
+            int threshold = dp(EDGE_THRESHOLD_DP);
+            int rightGap = availableSize().x - position.x - position.width;
+            if (offsetX <= -threshold && position.x <= threshold) edge = Edge.LEFT;
+            else if (offsetX >= threshold && rightGap <= threshold) edge = Edge.RIGHT;
+            if (edge != Edge.NONE) {
+                updateAppearance();
+                moveTo(position.x, position.y);
+            }
+        }
+        savePosition();
+    }
+
+    private void savePosition() {
+        prefs.edit().putInt(FLOATING_X, position.x).putInt(FLOATING_Y, position.y)
+                .putString(FLOATING_EDGE, edge.name()).apply();
     }
 
     private int dp(int value) {
@@ -167,7 +237,10 @@ public final class FloatingStudyService extends Service {
 
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (position != null) moveTo(position.x, position.y);
+        if (button != null) {
+            updateAppearance();
+            moveTo(position.x, position.y);
+        }
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
@@ -187,6 +260,7 @@ public final class FloatingStudyService extends Service {
         private int left;
         private int top;
         private boolean dragged;
+        private boolean active;
 
         @Override public boolean onTouch(View view, MotionEvent event) {
             switch (event.getActionMasked()) {
@@ -196,31 +270,43 @@ public final class FloatingStudyService extends Service {
                     left = position.x;
                     top = position.y;
                     dragged = false;
+                    active = true;
                     view.setPressed(true);
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    int dx = Math.round(event.getRawX() - startX);
-                    int dy = Math.round(event.getRawY() - startY);
-                    dragged |= Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop;
-                    if (dragged) {
-                        view.setPressed(false);
-                        moveTo(left + dx, top + dy);
-                    }
+                    if (active) dragTo(view, event);
                     return true;
                 case MotionEvent.ACTION_UP:
+                    if (!active) return true;
+                    int offsetX = dragTo(view, event);
+                    active = false;
                     view.setPressed(false);
                     if (dragged) {
-                        prefs.edit().putInt("floatingX", position.x).putInt("floatingY", position.y).apply();
+                        finishDrag(offsetX);
                     } else {
                         view.performClick();
                     }
                     return true;
                 case MotionEvent.ACTION_CANCEL:
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    if (active && dragged) moveTo(left, top);
+                    active = false;
                     view.setPressed(false);
                     return true;
                 default:
                     return false;
             }
+        }
+
+        private int dragTo(View view, MotionEvent event) {
+            int dx = Math.round(event.getRawX() - startX);
+            int dy = Math.round(event.getRawY() - startY);
+            dragged |= Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop;
+            if (dragged) {
+                view.setPressed(false);
+                moveTo(left + dx, top + dy);
+            }
+            return dx;
         }
     }
 }

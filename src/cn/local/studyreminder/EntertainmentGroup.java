@@ -35,4 +35,8 @@ final class EntertainmentGroup {
         Set<String> remaining = new HashSet<>(members(prefs));
         if (remaining.remove(pkg)) edit.putStringSet(MEMBERS, remaining);
     }
+
+    static void clearProgress(SharedPreferences.Editor edit) {
+        edit.remove(DAY).remove(USED).remove(NOTIFIED);
+    }
 }

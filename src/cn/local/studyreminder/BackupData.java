@@ -1,0 +1,227 @@
+package cn.local.studyreminder;
+
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import java.time.LocalDate;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.json.JSONTokener;
+
+final class BackupData {
+    static final String PENDING = "backupRestorePending";
+    private static final String FORMAT = "cn.local.studyreminder.backup";
+    private static final int VERSION = 1;
+    private static final String[] MINUTE_KEYS = {StudyTimer.STUDY_MINUTES, StudyTimer.REST_MINUTES,
+            EntertainmentGroup.MINUTES, DailyGoal.MINUTES};
+    private static final String[] CONSTELLATIONS = {GrowthRules.CYGNUS, GrowthRules.ORION};
+
+    final JSONObject file, settings;
+    final JSONArray days;
+    private final JSONObject growth;
+    private final String firstDay, selected;
+
+    private BackupData(JSONObject file) throws JSONException {
+        this.file = file;
+        if (!FORMAT.equals(file.getString("format")) || integer(file.get("version")) != VERSION) {
+            throw new JSONException("Unsupported backup");
+        }
+        firstDay = date(file.get("firstDay"));
+        days = file.getJSONArray("days");
+        Set<String> seen = new HashSet<>();
+        long total = 0;
+        for (int i = 0; i < days.length(); i++) {
+            JSONArray row = days.getJSONArray(i);
+            if (row.length() != 6 || !seen.add(date(row.get(0)))) throw new JSONException("Invalid day");
+            for (int j = 1; j < row.length(); j++) {
+                long millis = integer(row.get(j));
+                if (millis < 0) throw new JSONException("Invalid duration");
+                total = Math.addExact(total, millis);
+            }
+        }
+        growth = file.getJSONObject("growth");
+        selected = growth.isNull("selected") ? null : growth.getString("selected");
+        if (selected != null && !GrowthRules.valid(selected)) throw new JSONException("Invalid constellation");
+        for (String id : CONSTELLATIONS) {
+            JSONArray entry = growth.getJSONArray(id);
+            long millis = integer(entry.get(0));
+            long stage = integer(entry.get(1));
+            if (entry.length() != 2 || millis == Long.MIN_VALUE || stage < GrowthRules.stage(millis)
+                    || stage > GrowthRules.ASCEND || (selected == null && (millis != 0 || stage != 0))) {
+                throw new JSONException("Invalid growth data");
+            }
+        }
+        settings = file.getJSONObject("settings");
+        validateSettings(settings);
+    }
+
+    static BackupData parse(String contents) throws JSONException {
+        // This format has shallow nesting. Reject deeply nested files before JSONTokener recurses.
+        int depth = 0;
+        char quote = 0;
+        for (int i = 0; i < contents.length(); i++) {
+            char c = contents.charAt(i);
+            if (quote != 0) {
+                if (c == '\\') i++;
+                else if (c == quote) quote = 0;
+            } else if (c == '"') {
+                quote = c;
+            } else if (c == '\'' || c == '/' || c == '#') {
+                throw new JSONException("Invalid document");
+            } else if (c == '{' || c == '[') {
+                if (++depth > 12) throw new JSONException("Excessive nesting");
+            } else if (c == '}' || c == ']') {
+                if (--depth < 0) throw new JSONException("Invalid document");
+            }
+        }
+        if (depth != 0 || quote != 0) throw new JSONException("Incomplete document");
+        JSONTokener input = new JSONTokener(contents);
+        Object data = input.nextValue();
+        if (!(data instanceof JSONObject) || input.nextClean() != 0) throw new JSONException("Invalid document");
+        return new BackupData((JSONObject) data);
+    }
+
+    static BackupData capture(SQLiteDatabase db, GrowthStore.Snapshot snapshot, SharedPreferences prefs)
+            throws JSONException {
+        String first;
+        try (Cursor meta = db.rawQuery("SELECT first_day FROM stats_metadata WHERE id=1", null)) {
+            if (!meta.moveToFirst()) throw new JSONException("Missing statistics start");
+            first = meta.getString(0);
+        }
+        JSONArray days = new JSONArray();
+        try (Cursor rows = db.rawQuery("SELECT day,manual_study,auto_study,rest,entertainment,observed"
+                + " FROM daily_usage ORDER BY day", null)) {
+            while (rows.moveToNext()) {
+                JSONArray day = new JSONArray().put(rows.getString(0));
+                for (int i = 1; i < 6; i++) day.put(rows.getLong(i));
+                days.put(day);
+            }
+        }
+        JSONObject growth = new JSONObject().put("selected",
+                snapshot.active == null ? JSONObject.NULL : snapshot.active);
+        for (String id : CONSTELLATIONS) {
+            GrowthStore.Progress progress = snapshot.progress(id);
+            long millis = progress.millis;
+            // Export net progress at the snapshot time without settling live correction buckets.
+            try (Cursor row = db.rawQuery("SELECT COALESCE(SUM(delta),0) FROM growth_pending WHERE constellation=?",
+                    new String[]{id})) {
+                if (row.moveToFirst()) millis = Math.addExact(millis, row.getLong(0));
+            }
+            growth.put(id, new JSONArray().put(millis).put(Math.max(progress.stage, GrowthRules.stage(millis))));
+        }
+        JSONObject settings = new JSONObject();
+        Map<String, ?> saved = prefs.getAll();
+        for (String key : MINUTE_KEYS) if (saved.containsKey(key)) settings.put(key, saved.get(key));
+        settings.put("members", new JSONArray(EntertainmentGroup.members(prefs)));
+        JSONObject rules = new JSONObject();
+        for (Map.Entry<String, ?> value : saved.entrySet()) {
+            String key = value.getKey();
+            if (key.startsWith(Rule.PREFIX)) {
+                rules.put(key.substring(Rule.PREFIX.length()), new JSONObject((String) value.getValue()));
+            }
+        }
+        settings.put("rules", rules);
+        return new BackupData(new JSONObject().put("format", FORMAT).put("version", VERSION)
+                .put("firstDay", first).put("days", days).put("growth", growth).put("settings", settings));
+    }
+
+    int ruleCount() { return settings.optJSONObject("rules").length(); }
+
+    void replaceHistory(SQLiteDatabase db, int boot, long elapsed) throws JSONException {
+        db.delete("daily_usage", null, null);
+        db.delete("manual_spans", null, null);
+        db.delete("growth_pending", null, null);
+        db.delete("growth_progress", null, null);
+        db.delete("growth_selections", null, null);
+        for (int i = 0; i < days.length(); i++) {
+            JSONArray row = days.getJSONArray(i);
+            Object[] values = new Object[6];
+            for (int j = 0; j < values.length; j++) values[j] = row.get(j);
+            db.execSQL("INSERT INTO daily_usage VALUES(?,?,?,?,?,?)", values);
+        }
+        for (String id : CONSTELLATIONS) {
+            JSONArray progress = growth.getJSONArray(id);
+            db.execSQL("INSERT INTO growth_progress VALUES(?,?,?)",
+                    new Object[]{id, progress.getLong(0), progress.getInt(1)});
+        }
+        if (selected != null) {
+            db.execSQL("INSERT INTO growth_selections(boot,elapsed,constellation) VALUES(?,?,?)",
+                    new Object[]{boot, elapsed, selected});
+        }
+        db.execSQL("INSERT OR REPLACE INTO stats_metadata VALUES(1,?,1)", new Object[]{firstDay});
+        db.execSQL("INSERT OR REPLACE INTO tracking_state VALUES(1,?,?)", new Object[]{boot, elapsed});
+        db.execSQL("INSERT OR REPLACE INTO restore_settings VALUES(1,?)", new Object[]{settings.toString()});
+    }
+
+    static void applySettings(SharedPreferences prefs, JSONObject settings) throws JSONException {
+        SharedPreferences.Editor edit = prefs.edit();
+        for (String key : prefs.getAll().keySet()) if (key.startsWith(Rule.PREFIX)) edit.remove(key);
+        for (String key : MINUTE_KEYS) {
+            if (settings.has(key)) edit.putInt(key, settings.getInt(key));
+            else edit.remove(key);
+        }
+        Set<String> members = new HashSet<>();
+        JSONArray groups = settings.getJSONArray("members");
+        for (int i = 0; i < groups.length(); i++) members.add(groups.getString(i));
+        edit.putStringSet(EntertainmentGroup.MEMBERS, members);
+        EntertainmentGroup.clearProgress(edit);
+        JSONObject rules = settings.getJSONObject("rules");
+        for (Iterator<String> keys = rules.keys(); keys.hasNext();) {
+            String id = keys.next();
+            edit.putString(Rule.PREFIX + id, rules.getJSONObject(id).toString());
+        }
+        if (!edit.commit()) throw new IllegalStateException("Unable to save restored settings");
+    }
+
+    private static void validateSettings(JSONObject settings) throws JSONException {
+        for (String key : MINUTE_KEYS) {
+            if (!settings.has(key)) continue;
+            long minutes = integer(settings.get(key));
+            int max = DailyGoal.MINUTES.equals(key) ? DailyGoal.MAX_MINUTES : 240;
+            if (minutes < 1 || minutes > max) throw new JSONException("Invalid minutes");
+        }
+        validatePackages(settings.getJSONArray("members"));
+        JSONObject rules = settings.getJSONObject("rules");
+        for (Iterator<String> keys = rules.keys(); keys.hasNext();) {
+            String id = keys.next();
+            packageName(id);
+            JSONObject rule = rules.getJSONObject(id);
+            long minutes = integer(rule.get("minutes"));
+            long action = rule.has("action") ? integer(rule.get("action")) : Rule.NOTIFY_ONLY;
+            if (minutes < 1 || minutes > 240 || action < 0 || action >= Rule.ACTION_LABELS.length
+                    || !(rule.get("study") instanceof Boolean) || !(rule.get("repeat") instanceof Boolean)
+                    || !(rule.get("message") instanceof String)
+                    || (rule.has("studyDuringManualSession") && !(rule.get("studyDuringManualSession") instanceof Boolean))) {
+                throw new JSONException("Invalid rule");
+            }
+            if (rule.has("targets")) validatePackages(rule.getJSONArray("targets"));
+            if (rule.has("target") && !rule.getString("target").isEmpty()) packageName(rule.get("target"));
+        }
+    }
+
+    private static String date(Object value) throws JSONException {
+        if (!(value instanceof String) || ((String) value).length() != 10
+                || LocalDate.parse((String) value).getYear() < 1) throw new JSONException("Invalid date");
+        return (String) value;
+    }
+
+    private static long integer(Object value) throws JSONException {
+        if (!(value instanceof Long || value instanceof Integer)) throw new JSONException("Expected integer");
+        return ((Number) value).longValue();
+    }
+
+    private static void packageName(Object value) throws JSONException {
+        if (!(value instanceof String) || !((String) value).matches("[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)*")) {
+            throw new JSONException("Invalid package name");
+        }
+    }
+
+    private static void validatePackages(JSONArray values) throws JSONException {
+        for (int i = 0; i < values.length(); i++) packageName(values.get(i));
+    }
+}

@@ -38,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -64,6 +65,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences prefs;
     private LinearLayout root;
     private TextView autoStatus;
+    private TextView monitorSample;
     private TextView timerStatus;
     private TextView timerPhase;
     private TextView timerDetail;
@@ -78,12 +80,16 @@ public final class MainActivity extends Activity {
     private int page = HOME;
     private boolean editing;
     private SkyScreen sky;
+    private DailyGoal dailyGoal;
+    private BackupFlow backup;
     private final Map<String, Entry> apps = new LinkedHashMap<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = Reminders.prefs(this);
         sky = new SkyScreen(this, state);
+        dailyGoal = new DailyGoal(this);
+        backup = new BackupFlow(this);
         Reminders.createChannels(this);
         if (state != null) page = state.getInt("page", HOME);
     }
@@ -91,6 +97,7 @@ public final class MainActivity extends Activity {
     @Override public void onResume() {
         super.onResume();
         loadApps();
+        if (backup.recoverIfNeeded()) return;
         if (editing) refreshStatus();
         else render();
     }
@@ -110,6 +117,20 @@ public final class MainActivity extends Activity {
     @Override public void onPause() {
         handler.removeCallbacks(tick);
         super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        backup.dismiss();
+        super.onDestroy();
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent intent) {
+        super.onActivityResult(request, result, intent);
+        backup.result(request, result, intent);
+    }
+
+    void refreshAfterBackup() {
+        if (!isFinishing() && !isDestroyed()) render();
     }
 
     private void loadApps() {
@@ -135,7 +156,7 @@ public final class MainActivity extends Activity {
     }
 
     private LinearLayout screen() {
-        autoStatus = timerStatus = timerPhase = timerDetail = groupStatus = null;
+        autoStatus = monitorSample = timerStatus = timerPhase = timerDetail = groupStatus = null;
         timerCard = null;
         monitorSwitch = floatingSwitch = null;
         LinearLayout frame = new LinearLayout(this);
@@ -201,6 +222,7 @@ public final class MainActivity extends Activity {
 
     private void showHome() {
         showTimer();
+        dailyGoal.show(root);
         groupStatus = row(card(root, SURFACE), null, "娱乐组提醒累计", "", () -> navigate(RULES));
         autoStatus = row(card(root, SURFACE), null, "后台提醒", "", () -> navigate(SETTINGS));
     }
@@ -233,10 +255,11 @@ public final class MainActivity extends Activity {
         LinearLayout background = card(root, SURFACE);
         monitorSwitch = settingSwitch(background, "后台提醒", this::toggleMonitor);
         autoStatus = label(background, "");
+        monitorSample = label(background, "");
         section(root, "学习快捷入口");
         LinearLayout quick = card(root, SURFACE);
         floatingSwitch = settingSwitch(quick, "悬浮按钮", this::toggleFloatingButton);
-        label(quick, "可拖动，点一下按首页设置开始学习。");
+        label(quick, "拖到屏幕边缘收起，点小把手展开。");
         section(root, "通知与权限");
         LinearLayout permissions = card(root, SURFACE);
         row(permissions, null, "通知", access(Reminders.canNotify(this)), this::requestNotifications);
@@ -253,6 +276,10 @@ public final class MainActivity extends Activity {
             if (Reminders.canNotify(this)) Reminders.post(this, 22, "测试提醒", "能看到这条消息，说明通知已开启。");
             else requestNotifications();
         });
+        section(root, "本地备份");
+        LinearLayout data = card(root, SURFACE);
+        button(data, "导出备份", () -> backup.pick(true));
+        button(data, "恢复备份", () -> backup.pick(false));
     }
 
     private String access(boolean granted) {
@@ -285,8 +312,13 @@ public final class MainActivity extends Activity {
         }
         if (floatingSwitch != null) floatingSwitch.setChecked(FloatingStudyService.running);
         if (monitorSwitch != null) monitorSwitch.setChecked(UsageMonitor.running);
-        if (autoStatus != null) updateText(autoStatus, UsageMonitor.running
-                ? (active ? "学习和休息期间暂停" : "运行中") : "未开启");
+        if (autoStatus != null) updateText(autoStatus, monitorStatus(active));
+        if (monitorSample != null) {
+            long last = UsageMonitor.lastSuccessfulSample;
+            updateText(monitorSample, last == 0 ? "本次运行还没有成功读取使用事件"
+                    : "最近成功监测 " + android.text.format.DateFormat.getTimeFormat(this).format(new Date(last)));
+            monitorSample.setVisibility(UsageMonitor.running || last != 0 ? View.VISIBLE : View.GONE);
+        }
         if (groupStatus != null) {
             int members = EntertainmentGroup.members(prefs).size();
             long seconds = EntertainmentGroup.progress(prefs, System.currentTimeMillis()).used / 1000;
@@ -294,7 +326,17 @@ public final class MainActivity extends Activity {
                     "累计 %d 分 %02d 秒  ·  %d 个 App", seconds / 60, seconds % 60, members));
         }
         if (page == SKY) sky.refresh();
+        if (page == HOME) dailyGoal.refresh();
         handler.postDelayed(tick, 1000);
+    }
+
+    private String monitorStatus(boolean active) {
+        if (!Reminders.hasUsageAccess(this)) return "需要使用情况访问权限";
+        if (UsageMonitor.running) {
+            if (UsageMonitor.queryUnavailable) return "暂时无法读取使用事件";
+            return active ? "学习和休息期间暂停提醒" : "运行中";
+        }
+        return prefs.getBoolean(UsageMonitor.REQUESTED, false) ? "已停止 · 可重新开启" : "未开启";
     }
 
     private static void updateText(TextView view, String value) {
@@ -303,7 +345,10 @@ public final class MainActivity extends Activity {
 
     private void toggleMonitor() {
         Intent service = new Intent(this, UsageMonitor.class);
-        if (UsageMonitor.running) stopService(service);
+        if (UsageMonitor.running) {
+            prefs.edit().remove(UsageMonitor.REQUESTED).apply();
+            stopService(service);
+        }
         else if (!Reminders.canNotify(this)) requestNotifications();
         else if (!Reminders.hasUsageAccess(this)) requestUsageAccess();
         else startForegroundService(service);

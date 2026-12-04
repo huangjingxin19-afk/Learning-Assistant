@@ -415,7 +415,7 @@ final class SkyScreen {
         return "无可用记录";
     }
 
-    private static String duration(long millis) {
+    static String duration(long millis) {
         return duration(millis, false);
     }
 

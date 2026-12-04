@@ -5,6 +5,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
@@ -24,6 +25,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.json.JSONException;
+import org.json.JSONObject;
 import cn.local.studyreminder.StatsTimeline.Manual;
 import cn.local.studyreminder.StatsTimeline.Moment;
 import cn.local.studyreminder.StatsTimeline.Span;
@@ -34,6 +37,7 @@ final class StatsTracker extends SQLiteOpenHelper {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final int boot;
     private final GrowthStore growth;
+    private final SharedPreferences prefs;
 
     static synchronized StatsTracker get(Context context) {
         if (instance == null) instance = new StatsTracker(context.getApplicationContext());
@@ -41,7 +45,8 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     private StatsTracker(Context context) {
-        super(context, "usage-history.db", null, 2);
+        super(context, "usage-history.db", null, 3);
+        prefs = Reminders.prefs(context);
         boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
         growth = new GrowthStore(boot);
         IntentFilter clock = new IntentFilter(Intent.ACTION_TIME_CHANGED);
@@ -69,13 +74,103 @@ final class StatsTracker extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE stats_metadata (id INTEGER PRIMARY KEY CHECK (id=1),"
                 + " first_day TEXT NOT NULL, classification_version INTEGER NOT NULL)");
         GrowthStore.create(db);
+        createRestoreTable(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion != 1 || newVersion != 2) {
+        if (oldVersion < 1 || oldVersion > 2 || newVersion != 3) {
             throw new IllegalStateException("No migration from history version " + oldVersion);
         }
-        GrowthStore.create(db);
+        if (oldVersion == 1) GrowthStore.create(db);
+        createRestoreTable(db);
+    }
+
+    private static void createRestoreTable(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE restore_settings (id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT NOT NULL)");
+    }
+
+    @Override public void onOpen(SQLiteDatabase db) {
+        super.onOpen(db);
+        if (!db.isReadOnly()) finishRestore(db);
+    }
+
+    private void finishRestore(SQLiteDatabase db) {
+        String settings = null;
+        try (Cursor pending = db.rawQuery("SELECT payload FROM restore_settings WHERE id=1", null)) {
+            if (pending.moveToFirst()) settings = pending.getString(0);
+        }
+        if (settings != null) {
+            try {
+                BackupData.applySettings(prefs, new JSONObject(settings));
+            } catch (JSONException invalid) {
+                throw new IllegalStateException("Invalid pending restore", invalid);
+            }
+            db.delete("restore_settings", null, null);
+        }
+        if (prefs.contains(BackupData.PENDING) && !prefs.edit().remove(BackupData.PENDING).commit()) {
+            throw new IllegalStateException("Unable to finish backup restore");
+        }
+    }
+
+    void recoverRestore(Consumer<Boolean> callback) {
+        writer.execute(() -> {
+            boolean done = false;
+            try {
+                finishRestore(getWritableDatabase());
+                done = true;
+            } catch (RuntimeException error) {
+                Log.e("StudyStats", "Unable to finish restored settings", error);
+            }
+            boolean result = done;
+            main.post(() -> callback.accept(result));
+        });
+    }
+
+    void backup(Consumer<BackupData> callback) {
+        fetch(null, db -> {
+            try {
+                return BackupData.capture(db, growth.read(db), prefs);
+            } catch (JSONException invalid) {
+                throw new IllegalStateException("Unable to encode backup", invalid);
+            }
+        }, callback);
+    }
+
+    void restore(BackupData backup, Consumer<Boolean> callback) {
+        writer.execute(() -> {
+            boolean replaced = false;
+            boolean done = false;
+            SQLiteDatabase db = null;
+            try {
+                db = getWritableDatabase();
+                finishRestore(db);
+                if (!prefs.edit().putBoolean(BackupData.PENDING, true).commit()) {
+                    throw new IllegalStateException("Unable to prepare restore");
+                }
+                db.beginTransaction();
+                try {
+                    backup.replaceHistory(db, boot, SystemClock.elapsedRealtime());
+                    db.setTransactionSuccessful();
+                } finally {
+                    db.endTransaction();
+                }
+                replaced = true;
+                finishRestore(db);
+                done = true;
+            } catch (RuntimeException | JSONException error) {
+                Log.e("StudyStats", "Unable to restore backup", error);
+                if (db != null) {
+                    try {
+                        finishRestore(db);
+                        done = replaced;
+                    } catch (RuntimeException pending) {
+                        Log.e("StudyStats", "Restore will be retried on next open", pending);
+                    }
+                }
+            }
+            boolean result = done;
+            main.post(() -> callback.accept(result));
+        });
     }
 
     static Moment now() {

@@ -23,6 +23,7 @@ public final class StudyTimer extends BroadcastReceiver {
     private static final String EXACT_ACCESS = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED";
 
     static void start(Context context, int studyMinutes, int restMinutes) {
+        if (BackupFlow.restoring || Reminders.prefs(context).contains(BackupData.PENDING)) return;
         Reminders.prefs(context).edit().putInt(STUDY_MINUTES, studyMinutes)
                 .putInt(REST_MINUTES, restMinutes).apply();
         setPhase(context, STUDY, studyMinutes);
