@@ -92,7 +92,8 @@ public final class StatsTimelineTest {
             this.rest = rest;
         }
 
-        void add(LocalDate day, long millis, boolean automatic, boolean play, int replacedPhase) {
+        void add(LocalDate day, long from, long end, boolean automatic, boolean play, int replacedPhase) {
+            long millis = end - from;
             if (automatic) autoStudy += millis;
             if (play) entertainment += millis;
             if (replacedPhase == StatsTimeline.STUDY) manualStudy -= millis;

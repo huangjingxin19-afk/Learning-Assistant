@@ -7,6 +7,7 @@
 - 小说、短视频和游戏可以共用当天的娱乐计时。切到组外、锁屏或手动学习时暂停，回到娱乐组继续累计。
 - 用悬浮按钮或常驻通知启动学习计时。看网课前可以手动开启学习模式，在学习和休息期间暂停娱乐提醒。
 - 「星空」按日、周、月查看本机记录。只有学习时长会点亮星点，每天累计 30 分钟点亮一颗整星。
+- 在「星空 → 星座图鉴」选择天鹅座或猎户座培养。首次选择时，已有学习时长会一次性计入该星座。之后可随时切换，结算后的新学习时长计入当时培养的星座。累计 1 小时苏醒、5 小时觉醒、15 小时升华。
 
 ## 开始使用
 
@@ -26,12 +27,13 @@
 
 也可以设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME` 后直接运行脚本。输出为 `build/study-reminder-unsigned.apk`。要安装自行构建的版本，请使用 SDK 的 `apksigner` 和你自己的密钥签名。
 
-用 JDK 17 可单独运行统计分类、跨天切分和星点换算测试。
+用 JDK 17 可单独运行统计分类、跨天切分、星点换算和成长门槛测试。
 
 ```powershell
 New-Item -ItemType Directory -Force build/tests | Out-Null
-javac -encoding UTF-8 --release 8 -d build/tests src/cn/local/studyreminder/StatsTimeline.java tests/StatsTimelineTest.java
+javac -encoding UTF-8 --release 8 -d build/tests src/cn/local/studyreminder/StatsTimeline.java src/cn/local/studyreminder/GrowthRules.java tests/StatsTimelineTest.java tests/GrowthRulesTest.java
 java -cp build/tests cn.local.studyreminder.StatsTimelineTest
+java -cp build/tests cn.local.studyreminder.GrowthRulesTest
 ```
 
 ## 许可证

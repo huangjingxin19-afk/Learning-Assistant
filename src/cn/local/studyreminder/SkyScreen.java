@@ -22,6 +22,7 @@ final class SkyScreen {
 
     private final MainActivity activity;
     private final StatsTracker tracker;
+    private final GrowthScreen growth;
     private final ArrayDeque<Selection> parents = new ArrayDeque<>();
     private Selection selection = new Selection(Range.DAY, LocalDate.now(), null);
     private LinearLayout root;
@@ -36,6 +37,7 @@ final class SkyScreen {
     SkyScreen(MainActivity activity, Bundle saved) {
         this.activity = activity;
         tracker = StatsTracker.get(activity);
+        growth = new GrowthScreen(activity, tracker, saved, this::render);
         if (saved != null && saved.containsKey("skySelection")) {
             selection = Selection.restore(saved.getString("skySelection"));
             ArrayList<String> history = saved.getStringArrayList("skyParents");
@@ -44,6 +46,7 @@ final class SkyScreen {
     }
 
     void save(Bundle state) {
+        growth.save(state);
         state.putString("skySelection", selection.encode());
         ArrayList<String> history = new ArrayList<>();
         for (Selection parent : parents) history.add(parent.encode());
@@ -56,6 +59,7 @@ final class SkyScreen {
     }
 
     boolean back() {
+        if (growth.back()) return true;
         if (parents.isEmpty()) return false;
         selection = parents.pop();
         render();
@@ -67,6 +71,12 @@ final class SkyScreen {
         renderedToday = LocalDate.now();
         root.removeAllViews();
         rows.clear();
+        if (growth.isOpen()) {
+            growth.show(root);
+            return;
+        }
+        activity.row(activity.card(root, MainActivity.SURFACE), null, "星座图鉴",
+                "选择一座星座培养", growth::open);
         LinearLayout tabs = new LinearLayout(activity);
         root.addView(tabs);
         Range[] ranges = Range.values();
@@ -124,6 +134,10 @@ final class SkyScreen {
 
     void refresh() {
         if (root == null || !root.isAttachedToWindow()) return;
+        if (growth.isOpen()) {
+            growth.refresh();
+            return;
+        }
         if (!LocalDate.now().equals(renderedToday)) render();
         else if (SystemClock.elapsedRealtime() - lastQuery >= 5000) load(selection.start(), selection.end());
     }

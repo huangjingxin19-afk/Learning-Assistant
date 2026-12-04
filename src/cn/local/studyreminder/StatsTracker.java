@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import cn.local.studyreminder.StatsTimeline.Manual;
 import cn.local.studyreminder.StatsTimeline.Moment;
 import cn.local.studyreminder.StatsTimeline.Span;
@@ -32,6 +33,7 @@ final class StatsTracker extends SQLiteOpenHelper {
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final int boot;
+    private final GrowthStore growth;
 
     static synchronized StatsTracker get(Context context) {
         if (instance == null) instance = new StatsTracker(context.getApplicationContext());
@@ -39,8 +41,9 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     private StatsTracker(Context context) {
-        super(context, "usage-history.db", null, 1);
+        super(context, "usage-history.db", null, 2);
         boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+        growth = new GrowthStore(boot);
         IntentFilter clock = new IntentFilter(Intent.ACTION_TIME_CHANGED);
         clock.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -65,10 +68,14 @@ final class StatsTracker extends SQLiteOpenHelper {
         db.execSQL("CREATE UNIQUE INDEX manual_active ON manual_spans(active) WHERE active = 1");
         db.execSQL("CREATE TABLE stats_metadata (id INTEGER PRIMARY KEY CHECK (id=1),"
                 + " first_day TEXT NOT NULL, classification_version INTEGER NOT NULL)");
+        GrowthStore.create(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("No migration from history version " + oldVersion);
+        if (oldVersion != 1 || newVersion != 2) {
+            throw new IllegalStateException("No migration from history version " + oldVersion);
+        }
+        GrowthStore.create(db);
     }
 
     static Moment now() {
@@ -95,21 +102,34 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     void query(LocalDate from, LocalDate endExclusive, Consumer<Snapshot> callback) {
+        fetch(null, db -> readDays(db, from, endExclusive), callback);
+    }
+
+    void queryGrowth(Consumer<GrowthStore.Snapshot> callback) {
+        fetch(null, growth::read, callback);
+    }
+
+    void selectConstellation(String id, Consumer<GrowthStore.Snapshot> callback) {
+        fetch(id, growth::read, callback);
+    }
+
+    private <T> void fetch(String selected, Function<SQLiteDatabase, T> read, Consumer<T> callback) {
         Moment at = now();
         writer.execute(() -> {
-            Snapshot snapshot = null;
+            T snapshot = null;
             try {
                 SQLiteDatabase db = getWritableDatabase();
                 transaction(db, at, () -> {
                     Map<LocalDate, Day> changes = new LinkedHashMap<>();
                     advanceManual(db, at, changes);
                     writeDays(db, changes);
+                    if (selected != null) growth.select(db, at.elapsed, selected);
                 });
-                snapshot = readDays(db, from, endExclusive);
+                snapshot = read.apply(db);
             } catch (RuntimeException error) {
                 Log.e("StudyStats", "Unable to read statistics", error);
             }
-            Snapshot result = snapshot;
+            T result = snapshot;
             main.post(() -> callback.accept(result));
         });
     }
@@ -134,6 +154,7 @@ final class StatsTracker extends SQLiteOpenHelper {
             String day = java.time.Instant.ofEpochMilli(at.wall).atZone(at.zone).toLocalDate().toString();
             db.execSQL("INSERT OR IGNORE INTO stats_metadata VALUES (1, ?, 1)", new Object[]{day});
             work.run();
+            growth.settle(db, at.elapsed);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -177,6 +198,7 @@ final class StatsTracker extends SQLiteOpenHelper {
                 if (phase == StatsTimeline.STUDY) delta.manualStudy += millis;
                 else delta.rest += millis;
             });
+            if (phase == StatsTimeline.STUDY) growth.attribute(db, booked, end, 1, at.elapsed);
             db.execSQL("UPDATE manual_spans SET booked=?, active=? WHERE id=?",
                     new Object[]{end, end == deadline ? 0 : 1, id});
         }
@@ -206,12 +228,19 @@ final class StatsTracker extends SQLiteOpenHelper {
             long start = Math.max(consumed, span.start);
             if (span.end <= start) continue;
             StatsTimeline.classify(new Span(start, span.end, span.app), at, manual,
-                    (date, millis, auto, entertainment, replaced) -> {
+                    (date, from, end, auto, entertainment, replaced) -> {
+                long millis = end - from;
                 Day delta = day(changes, date);
                 delta.observed += millis;
-                if (auto) delta.autoStudy += millis;
+                if (auto) {
+                    delta.autoStudy += millis;
+                    growth.attribute(db, from, end, 1, at.elapsed);
+                }
                 if (entertainment) delta.entertainment += millis;
-                if (replaced == StatsTimeline.STUDY) delta.manualStudy -= millis;
+                if (replaced == StatsTimeline.STUDY) {
+                    delta.manualStudy -= millis;
+                    growth.attribute(db, from, end, -1, at.elapsed);
+                }
                 if (replaced == StatsTimeline.REST) delta.rest -= millis;
             });
             consumed = span.end;
