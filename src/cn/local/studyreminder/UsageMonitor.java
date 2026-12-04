@@ -30,6 +30,7 @@ public final class UsageMonitor extends Service {
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final StatsTimeline.ObservationWindow observation = new StatsTimeline.ObservationWindow();
+    private final StatsTimeline.AppVisit appVisit = new StatsTimeline.AppVisit();
     private SharedPreferences prefs;
     private long cursor;
     private long groupFrom;
@@ -170,6 +171,7 @@ public final class UsageMonitor extends Service {
             foreground = null;
             lastResumed = null;
             resetSession();
+            appVisit.reset();
             cursor = end - 5 * 60000L;
         }
         UsageEvents events = queryEvents(cursor, end);
@@ -202,11 +204,13 @@ public final class UsageMonitor extends Service {
                 lastResumed = pkg;
                 foreground = pkg;
                 activity = event.getClassName();
+                if (pkg != null) appVisit.enter(pkg, segment);
                 if (unlocked) observation.observeForeground();
             } else if (type == UsageEvents.Event.MOVE_TO_BACKGROUND
                     && Objects.equals(foreground, pkg)
                     && Objects.equals(activity, event.getClassName())) {
                 foreground = null;
+                appVisit.leave(segment);
             }
         }
         if (unlocked) recordSegment(observed, now, progress, members, segment, end);
@@ -230,7 +234,7 @@ public final class UsageMonitor extends Service {
                     ? StatsTimeline.DUAL_USE_APP : StatsTimeline.ENTERTAINMENT_APP;
         }
         observed.add(new StatsTimeline.Span(now.elapsed + (start - now.wall),
-                now.elapsed + (toWall - now.wall), app));
+                now.elapsed + (toWall - now.wall), app, current == null ? null : foreground, appVisit.started));
     }
 
     private boolean checkGroup(EntertainmentProgress progress) {

@@ -46,7 +46,7 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     private StatsTracker(Context context) {
-        super(context, "usage-history.db", null, 4);
+        super(context, "usage-history.db", null, 5);
         this.context = context;
         prefs = Reminders.prefs(context);
         boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
@@ -78,15 +78,18 @@ final class StatsTracker extends SQLiteOpenHelper {
         GrowthStore.create(db);
         createRestoreTable(db);
         ActivityHistory.create(db);
+        AppUsage.create(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion < 1 || oldVersion > 3 || newVersion != 4) {
+        if (oldVersion < 1 || oldVersion > 4 || newVersion != 5) {
             throw new IllegalStateException("No migration from history version " + oldVersion);
         }
         if (oldVersion == 1) GrowthStore.create(db);
         if (oldVersion < 3) createRestoreTable(db);
-        ActivityHistory.create(db);
+        if (oldVersion < 4) ActivityHistory.create(db);
+        else db.execSQL("ALTER TABLE activity_history ADD COLUMN package_name TEXT");
+        AppUsage.create(db);
     }
 
     private static void createRestoreTable(SQLiteDatabase db) {
@@ -253,6 +256,14 @@ final class StatsTracker extends SQLiteOpenHelper {
         fetch(null, db -> readHistory(db, today), callback);
     }
 
+    void queryAppRanks(LocalDate from, LocalDate until, int filter, Consumer<List<AppUsage.Rank>> callback) {
+        fetch(null, db -> AppUsage.ranks(db, from, until, filter), callback);
+    }
+
+    void queryAppTrend(String pkg, LocalDate from, LocalDate until, Consumer<Map<LocalDate, Long>> callback) {
+        fetch(null, db -> AppUsage.trend(db, pkg, from, until), callback);
+    }
+
     void queryGrowth(Consumer<GrowthStore.Snapshot> callback) {
         fetch(null, growth::read, callback);
     }
@@ -378,29 +389,34 @@ final class StatsTracker extends SQLiteOpenHelper {
         for (Span span : spans) {
             long start = Math.max(consumed, span.start);
             if (span.end <= start) continue;
-            StatsTimeline.classify(new Span(start, span.end, span.app), at, manual,
-                    (date, from, end, auto, entertainment, replaced, anchor) -> {
+            StatsTimeline.classify(span.from(start), at, manual,
+                    (date, from, end, auto, entertainment, phase, anchor) -> {
                 long millis = end - from;
                 Day delta = day(changes, date);
                 delta.observed += millis;
+                if (span.packageName != null) {
+                    AppUsage.book(db, boot, date, span, entertainment ? AppUsage.ENTERTAINMENT : AppUsage.STUDY, millis);
+                }
                 if (auto) {
                     delta.autoStudy += millis;
                     growth.attribute(db, from, end, 1, at.elapsed);
-                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.AUTO_STUDY);
+                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.AUTO_STUDY, span.packageName);
                 }
                 if (entertainment) {
                     delta.entertainment += millis;
-                    if (replaced != StatsTimeline.IDLE) {
+                    if (phase != StatsTimeline.IDLE) {
                         ActivityHistory.removeOverlap(db, boot, from, end,
-                                replaced == StatsTimeline.STUDY ? ActivityHistory.MANUAL_STUDY : ActivityHistory.REST);
+                                phase == StatsTimeline.STUDY ? ActivityHistory.MANUAL_STUDY : ActivityHistory.REST);
                     }
-                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.ENTERTAINMENT);
+                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.ENTERTAINMENT, span.packageName);
+                    if (phase == StatsTimeline.STUDY) {
+                        delta.manualStudy -= millis;
+                        growth.attribute(db, from, end, -1, at.elapsed);
+                    }
+                    if (phase == StatsTimeline.REST) delta.rest -= millis;
+                } else if (phase == StatsTimeline.STUDY && span.packageName != null) {
+                    ActivityHistory.assignStudySource(db, boot, from, end, span.packageName);
                 }
-                if (replaced == StatsTimeline.STUDY) {
-                    delta.manualStudy -= millis;
-                    growth.attribute(db, from, end, -1, at.elapsed);
-                }
-                if (replaced == StatsTimeline.REST) delta.rest -= millis;
             });
             consumed = span.end;
         }

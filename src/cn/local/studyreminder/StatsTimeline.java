@@ -69,11 +69,43 @@ final class StatsTimeline {
         final long start;
         final long end;
         final int app;
+        final String packageName;
+        final long sessionStartWall;
 
         Span(long start, long end, int app) {
+            this(start, end, app, null, 0);
+        }
+
+        Span(long start, long end, int app, String packageName, long sessionStartWall) {
             this.start = start;
             this.end = end;
             this.app = app;
+            this.packageName = packageName;
+            this.sessionStartWall = sessionStartWall;
+        }
+
+        Span from(long start) {
+            return new Span(start, end, app, packageName, sessionStartWall);
+        }
+    }
+
+    /** Keep the same visit across activity changes within one foreground app. */
+    static final class AppVisit {
+        private String packageName;
+        private long leftAt;
+        long started;
+
+        void enter(String next, long at) {
+            if (!next.equals(packageName) || (leftAt != 0 && at - leftAt > 1000)) started = at;
+            packageName = next;
+            leftAt = 0;
+        }
+
+        void leave(long at) { leftAt = at; }
+
+        void reset() {
+            packageName = null;
+            leftAt = 0;
         }
     }
 
@@ -92,7 +124,7 @@ final class StatsTimeline {
     interface DayConsumer { void add(LocalDate day, long millis); }
     interface DayRangeConsumer { void add(LocalDate day, long from, long end); }
     interface ObservationConsumer {
-        void add(LocalDate day, long from, long end, boolean automaticStudy, boolean entertainment, int replacedPhase,
+        void add(LocalDate day, long from, long end, boolean automaticStudy, boolean entertainment, int manualPhase,
                  Moment anchor);
     }
 
@@ -128,7 +160,7 @@ final class StatsTimeline {
         boolean entertainment = app == ENTERTAINMENT_APP || (app == DUAL_USE_APP && phase != STUDY);
         boolean automaticStudy = phase == IDLE && app == STUDY_APP;
         byDayRange(anchor, from, end, (day, start, finish) ->
-                consumer.add(day, start, finish, automaticStudy, entertainment, entertainment ? phase : IDLE, anchor));
+                consumer.add(day, start, finish, automaticStudy, entertainment, phase, anchor));
     }
 
     static long fullStars(long millis) { return millis / STAR_UNIT_MS; }

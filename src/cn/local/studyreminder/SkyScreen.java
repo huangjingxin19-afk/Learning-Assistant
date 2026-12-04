@@ -31,6 +31,7 @@ final class SkyScreen {
     private final MainActivity activity;
     private final StatsTracker tracker;
     private final GrowthScreen growth;
+    private final AppUsageScreen appUsage;
     private final ArrayDeque<Selection> parents = new ArrayDeque<>();
     private Selection selection = new Selection(Range.YEAR, LocalDate.now(), null);
     private LinearLayout root;
@@ -54,6 +55,10 @@ final class SkyScreen {
         this.activity = activity;
         tracker = StatsTracker.get(activity);
         growth = new GrowthScreen(activity, tracker, saved, this::render);
+        appUsage = new AppUsageScreen(activity, tracker, saved, () -> {
+            render();
+            scrollToTop();
+        });
         if (saved != null && saved.containsKey("skySelection")) {
             selection = Selection.restore(saved.getString("skySelection"));
             ArrayList<String> history = saved.getStringArrayList("skyParents");
@@ -63,6 +68,7 @@ final class SkyScreen {
 
     void save(Bundle state) {
         growth.save(state);
+        appUsage.save(state);
         state.putString("skySelection", selection.encode());
         ArrayList<String> history = new ArrayList<>();
         for (Selection parent : parents) history.add(parent.encode());
@@ -76,6 +82,7 @@ final class SkyScreen {
 
     boolean back() {
         if (growth.back()) return true;
+        if (appUsage.back()) return true;
         if (parents.isEmpty()) return false;
         selection = parents.pop();
         render();
@@ -91,6 +98,10 @@ final class SkyScreen {
         historyRows.clear();
         if (growth.isOpen()) {
             growth.show(root);
+            return;
+        }
+        if (appUsage.isOpen()) {
+            appUsage.show(root, selection.start(), selection.end(), renderedToday);
             return;
         }
         if (selection.range == Range.HISTORY) {
@@ -159,6 +170,9 @@ final class SkyScreen {
         breakdown = activity.label(totals, "");
         other = activity.label(totals, "");
         coverage = activity.label(totals, "");
+        if (selection.range == Range.DAY || selection.range == Range.WEEK) {
+            root.addView(activity.control("App 使用统计", MainActivity.SURFACE, MainActivity.GREEN, appUsage::open));
+        }
         if (selection.range == Range.DAY) {
             activityLimit = DayActivityView.PAGE_SIZE;
             dayActivity = new DayActivityView(activity, root, () -> {
@@ -266,6 +280,7 @@ final class SkyScreen {
             return;
         }
         if (!LocalDate.now().equals(renderedToday)) render();
+        else if (appUsage.isOpen()) appUsage.refresh();
         else if (SystemClock.elapsedRealtime() - lastQuery >= 5000) {
             if (selection.range == Range.HISTORY) loadHistory();
             else load(selection.start(), selection.end());

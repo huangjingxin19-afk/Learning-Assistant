@@ -485,9 +485,15 @@ public final class MainActivity extends Activity {
         AppPicker.many(this, "选择要添加的 App", available, Collections.emptySet(), false, this::ruleDialog);
     }
 
-    private Entry entry(String pkg) {
+    Entry entry(String pkg) {
         Entry app = apps.get(pkg);
         return app == null ? new Entry(pkg, pkg, null) : app;
+    }
+
+    String appName(String pkg) {
+        Entry app = apps.get(pkg);
+        if (app == null) return pkg;
+        return app.duplicateLabel ? app.label + " · " + pkg : app.label;
     }
 
     private List<Entry> configuredApps(boolean entertainmentOnly) {

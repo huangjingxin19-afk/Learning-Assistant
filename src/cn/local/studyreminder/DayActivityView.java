@@ -52,7 +52,7 @@ final class DayActivityView {
             ActivityHistory.Entry entry = page.entries.get(i);
             TextView[] row = i < rows.size() ? rows.get(i) : addRow();
             int kind = entry.kind - 1;
-            setText(row[0], LABELS[kind]);
+            setText(row[0], entry.source == null ? LABELS[kind] : LABELS[kind] + "  ·  " + activity.appName(entry.source));
             row[0].setTextColor(COLORS[kind]);
             ZoneId zone = ZoneId.of(entry.zone);
             ZonedDateTime start = Instant.ofEpochMilli(entry.wall).atZone(zone);

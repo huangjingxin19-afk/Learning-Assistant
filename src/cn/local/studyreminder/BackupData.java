@@ -21,7 +21,7 @@ import cn.local.studyreminder.GrowthRules.Constellation;
 final class BackupData {
     static final String PENDING = "backupRestorePending";
     private static final String FORMAT = "cn.local.studyreminder.backup";
-    private static final int VERSION = 3;
+    private static final int VERSION = 4;
     private static final Constellation[] LEGACY = {Constellation.CYGNUS, Constellation.ORION};
     private static final String[] MINUTE_KEYS = {StudyTimer.STUDY_MINUTES, StudyTimer.REST_MINUTES,
             EntertainmentGroup.MINUTES, DailyGoal.MINUTES};
@@ -29,6 +29,7 @@ final class BackupData {
     final JSONObject file, settings;
     final JSONArray days;
     final JSONArray activity;
+    final JSONArray appUsage;
     private final Map<Constellation, GrowthStore.Progress> progress = new EnumMap<>(Constellation.class);
     private final String firstDay, selected;
 
@@ -57,7 +58,8 @@ final class BackupData {
         activity = version >= 3 ? file.getJSONArray("activity") : new JSONArray();
         for (int i = 0; i < activity.length(); i++) {
             JSONArray row = activity.getJSONArray(i);
-            if (row.length() != 5) throw new JSONException("Invalid activity");
+            if (row.length() != 5 && (version < 4 || row.length() != 6)) throw new JSONException("Invalid activity");
+            if (row.length() == 6) packageName(row.get(5));
             String day = date(row.get(0));
             long wall = integer(row.get(1));
             long duration = integer(row.get(2));
@@ -75,6 +77,24 @@ final class BackupData {
                 throw new JSONException("Activity is outside the daily statistics");
             }
             available[category] -= duration;
+        }
+        appUsage = version >= 4 ? file.getJSONArray("appUsage") : new JSONArray();
+        Set<String> appDays = new HashSet<>();
+        for (int i = 0; i < appUsage.length(); i++) {
+            JSONArray row = appUsage.getJSONArray(i);
+            if (row.length() != 5) throw new JSONException("Invalid App usage");
+            String day = date(row.get(0));
+            packageName(row.get(1));
+            long kind = integer(row.get(2));
+            long millis = integer(row.get(3));
+            long visits = integer(row.get(4));
+            long[] available = remaining.get(day);
+            if ((kind != AppUsage.STUDY && kind != AppUsage.ENTERTAINMENT) || millis <= 0
+                    || visits < 0 || visits > millis || available == null || available[4] < millis
+                    || !appDays.add(day + "|" + row.getString(1) + "|" + kind)) {
+                throw new JSONException("App usage is outside the observed daily time");
+            }
+            available[4] -= millis;
         }
         JSONObject growth = file.getJSONObject("growth");
         Constellation[] entries = version == 1 ? LEGACY : Constellation.values();
@@ -142,10 +162,20 @@ final class BackupData {
             }
         }
         JSONArray activity = new JSONArray();
-        try (Cursor rows = db.rawQuery("SELECT day,wall,ended-started,zone,kind FROM activity_history"
+        try (Cursor rows = db.rawQuery("SELECT day,wall,ended-started,zone,kind,package_name FROM activity_history"
                 + " ORDER BY day,wall,id", null)) {
-            while (rows.moveToNext()) activity.put(new JSONArray().put(rows.getString(0)).put(rows.getLong(1))
-                    .put(rows.getLong(2)).put(rows.getString(3)).put(rows.getInt(4)));
+            while (rows.moveToNext()) {
+                JSONArray interval = new JSONArray().put(rows.getString(0)).put(rows.getLong(1))
+                        .put(rows.getLong(2)).put(rows.getString(3)).put(rows.getInt(4));
+                if (!rows.isNull(5)) interval.put(rows.getString(5));
+                activity.put(interval);
+            }
+        }
+        JSONArray appUsage = new JSONArray();
+        try (Cursor rows = db.rawQuery("SELECT day,package,kind,millis,visits FROM app_usage ORDER BY day,package,kind",
+                null)) {
+            while (rows.moveToNext()) appUsage.put(new JSONArray().put(rows.getString(0)).put(rows.getString(1))
+                    .put(rows.getInt(2)).put(rows.getLong(3)).put(rows.getLong(4)));
         }
         JSONObject growth = new JSONObject().put("selected",
                 snapshot.active == null ? JSONObject.NULL : snapshot.active);
@@ -175,7 +205,7 @@ final class BackupData {
         settings.put("rules", rules);
         return new BackupData(new JSONObject().put("format", FORMAT).put("version", VERSION)
                 .put("firstDay", first).put("days", days).put("activity", activity)
-                .put("growth", growth).put("settings", settings));
+                .put("appUsage", appUsage).put("growth", growth).put("settings", settings));
     }
 
     int ruleCount() { return settings.optJSONObject("rules").length(); }
@@ -184,6 +214,8 @@ final class BackupData {
         db.delete("daily_usage", null, null);
         db.delete("manual_spans", null, null);
         db.delete("activity_history", null, null);
+        db.delete("app_usage", null, null);
+        db.delete("app_visits", null, null);
         db.delete("growth_pending", null, null);
         db.delete("growth_progress", null, null);
         db.delete("growth_selections", null, null);
@@ -195,7 +227,13 @@ final class BackupData {
         }
         for (int i = 0; i < activity.length(); i++) {
             JSONArray row = activity.getJSONArray(i);
-            ActivityHistory.restore(db, row.getString(0), row.getLong(1), row.getLong(2), row.getString(3), row.getInt(4));
+            ActivityHistory.restore(db, row.getString(0), row.getLong(1), row.getLong(2), row.getString(3),
+                    row.getInt(4), row.length() == 6 ? row.getString(5) : null);
+        }
+        for (int i = 0; i < appUsage.length(); i++) {
+            JSONArray row = appUsage.getJSONArray(i);
+            db.execSQL("INSERT INTO app_usage VALUES(?,?,?,?,?)", new Object[]{row.getString(0), row.getString(1),
+                    row.getInt(2), row.getLong(3), row.getLong(4)});
         }
         for (Map.Entry<Constellation, GrowthStore.Progress> entry : progress.entrySet()) {
             GrowthStore.Progress value = entry.getValue();

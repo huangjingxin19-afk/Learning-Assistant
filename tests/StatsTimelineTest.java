@@ -22,6 +22,7 @@ public final class StatsTimelineTest {
         splitCalendarDays();
         detectClockChanges();
         resumeObservationAfterPollGap();
+        countForegroundVisitsAcrossActivityChanges();
         testStarBoundaries();
         System.out.println("StatsTimeline tests passed.");
     }
@@ -151,6 +152,28 @@ public final class StatsTimelineTest {
         }
     }
 
+    private static void countForegroundVisitsAcrossActivityChanges() {
+        StatsTimeline.AppVisit visit = new StatsTimeline.AppVisit();
+        visit.enter("com.example.video", 1000);
+        visit.leave(3000);
+        visit.enter("com.example.video", 3020);
+        equal(1000, visit.started);
+        visit.enter("com.example.reader", 5000);
+        equal(5000, visit.started);
+        visit.enter("com.example.video", 7000);
+        equal(7000, visit.started);
+        visit.leave(8000);
+        visit.enter("com.example.video", 20000);
+        equal(20000, visit.started);
+        visit.reset();
+        visit.enter("com.example.video", 30000);
+        equal(30000, visit.started);
+        Span span = new Span(100, 500, StatsTimeline.ENTERTAINMENT_APP, "com.example.video", visit.started);
+        Span clipped = span.from(200);
+        if (!span.packageName.equals(clipped.packageName)) throw new AssertionError("Clipping lost the App source");
+        equal(visit.started, clipped.sessionStartWall);
+    }
+
     private static void equal(long expected, long actual) {
         if (expected != actual) throw new AssertionError("Expected " + expected + ", got " + actual);
     }
@@ -167,8 +190,8 @@ public final class StatsTimelineTest {
             long millis = end - from;
             if (automatic) autoStudy += millis;
             if (play) entertainment += millis;
-            if (replacedPhase == StatsTimeline.STUDY) manualStudy -= millis;
-            if (replacedPhase == StatsTimeline.REST) rest -= millis;
+            if (play && replacedPhase == StatsTimeline.STUDY) manualStudy -= millis;
+            if (play && replacedPhase == StatsTimeline.REST) rest -= millis;
         }
     }
 }
