@@ -61,14 +61,15 @@ final class StatsTimeline {
     interface DayConsumer { void add(LocalDate day, long millis); }
     interface DayRangeConsumer { void add(LocalDate day, long from, long end); }
     interface ObservationConsumer {
-        void add(LocalDate day, long from, long end, boolean automaticStudy, boolean entertainment, int replacedPhase);
+        void add(LocalDate day, long from, long end, boolean automaticStudy, boolean entertainment, int replacedPhase,
+                 Moment anchor);
     }
 
     static void byDay(Moment anchor, long from, long to, DayConsumer consumer) {
         byDayRange(anchor, from, to, (day, start, end) -> consumer.add(day, end - start));
     }
 
-    private static void byDayRange(Moment anchor, long from, long to, DayRangeConsumer consumer) {
+    static void byDayRange(Moment anchor, long from, long to, DayRangeConsumer consumer) {
         while (from < to) {
             LocalDate day = Instant.ofEpochMilli(anchor.wallAt(from)).atZone(anchor.zone).toLocalDate();
             long nextMidnight = day.plusDays(1).atStartOfDay(anchor.zone).toInstant().toEpochMilli();
@@ -96,7 +97,7 @@ final class StatsTimeline {
         boolean entertainment = app == ENTERTAINMENT_APP || (app == DUAL_USE_APP && phase != STUDY);
         boolean automaticStudy = phase == IDLE && app == STUDY_APP;
         byDayRange(anchor, from, end, (day, start, finish) ->
-                consumer.add(day, start, finish, automaticStudy, entertainment, entertainment ? phase : IDLE));
+                consumer.add(day, start, finish, automaticStudy, entertainment, entertainment ? phase : IDLE, anchor));
     }
 
     static long fullStars(long millis) { return millis / STAR_UNIT_MS; }

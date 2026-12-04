@@ -3,7 +3,9 @@ package cn.local.studyreminder;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -19,34 +21,60 @@ import cn.local.studyreminder.GrowthRules.Constellation;
 final class BackupData {
     static final String PENDING = "backupRestorePending";
     private static final String FORMAT = "cn.local.studyreminder.backup";
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
     private static final Constellation[] LEGACY = {Constellation.CYGNUS, Constellation.ORION};
     private static final String[] MINUTE_KEYS = {StudyTimer.STUDY_MINUTES, StudyTimer.REST_MINUTES,
             EntertainmentGroup.MINUTES, DailyGoal.MINUTES};
 
     final JSONObject file, settings;
     final JSONArray days;
+    final JSONArray activity;
     private final Map<Constellation, GrowthStore.Progress> progress = new EnumMap<>(Constellation.class);
     private final String firstDay, selected;
 
     private BackupData(JSONObject file) throws JSONException {
         this.file = file;
         long version = integer(file.get("version"));
-        if (!FORMAT.equals(file.getString("format")) || (version != 1 && version != VERSION)) {
+        if (!FORMAT.equals(file.getString("format")) || version < 1 || version > VERSION) {
             throw new JSONException("Unsupported backup");
         }
         firstDay = date(file.get("firstDay"));
         days = file.getJSONArray("days");
-        Set<String> seen = new HashSet<>();
+        Map<String, long[]> remaining = new HashMap<>();
         long total = 0;
         for (int i = 0; i < days.length(); i++) {
             JSONArray row = days.getJSONArray(i);
-            if (row.length() != 6 || !seen.add(date(row.get(0)))) throw new JSONException("Invalid day");
+            if (row.length() != 6) throw new JSONException("Invalid day");
+            long[] durations = new long[5];
+            if (remaining.put(date(row.get(0)), durations) != null) throw new JSONException("Duplicate day");
             for (int j = 1; j < row.length(); j++) {
                 long millis = integer(row.get(j));
                 if (millis < 0) throw new JSONException("Invalid duration");
+                durations[j - 1] = millis;
                 total = Math.addExact(total, millis);
             }
+        }
+        activity = version >= 3 ? file.getJSONArray("activity") : new JSONArray();
+        for (int i = 0; i < activity.length(); i++) {
+            JSONArray row = activity.getJSONArray(i);
+            if (row.length() != 5) throw new JSONException("Invalid activity");
+            String day = date(row.get(0));
+            long wall = integer(row.get(1));
+            long duration = integer(row.get(2));
+            Object zoneId = row.get(3);
+            long kind = integer(row.get(4));
+            if (!(zoneId instanceof String) || kind < ActivityHistory.MANUAL_STUDY
+                    || kind > ActivityHistory.ENTERTAINMENT || duration <= 0) throw new JSONException("Invalid activity");
+            ZoneId zone = ZoneId.of((String) zoneId);
+            long[] available = remaining.get(day);
+            int category = (int) kind - 1;
+            if (available == null || available[category] < duration
+                    || !Instant.ofEpochMilli(wall).atZone(zone).toLocalDate().toString().equals(day)
+                    || !Instant.ofEpochMilli(Math.addExact(wall, duration - 1)).atZone(zone)
+                            .toLocalDate().toString().equals(day)) {
+                throw new JSONException("Activity is outside the daily statistics");
+            }
+            available[category] -= duration;
         }
         JSONObject growth = file.getJSONObject("growth");
         Constellation[] entries = version == 1 ? LEGACY : Constellation.values();
@@ -113,6 +141,12 @@ final class BackupData {
                 days.put(day);
             }
         }
+        JSONArray activity = new JSONArray();
+        try (Cursor rows = db.rawQuery("SELECT day,wall,ended-started,zone,kind FROM activity_history"
+                + " ORDER BY day,wall,id", null)) {
+            while (rows.moveToNext()) activity.put(new JSONArray().put(rows.getString(0)).put(rows.getLong(1))
+                    .put(rows.getLong(2)).put(rows.getString(3)).put(rows.getInt(4)));
+        }
         JSONObject growth = new JSONObject().put("selected",
                 snapshot.active == null ? JSONObject.NULL : snapshot.active);
         // Export net progress at the snapshot time without settling live correction buckets.
@@ -139,7 +173,8 @@ final class BackupData {
         }
         settings.put("rules", rules);
         return new BackupData(new JSONObject().put("format", FORMAT).put("version", VERSION)
-                .put("firstDay", first).put("days", days).put("growth", growth).put("settings", settings));
+                .put("firstDay", first).put("days", days).put("activity", activity)
+                .put("growth", growth).put("settings", settings));
     }
 
     int ruleCount() { return settings.optJSONObject("rules").length(); }
@@ -147,6 +182,7 @@ final class BackupData {
     void replaceHistory(SQLiteDatabase db, int boot, long elapsed) throws JSONException {
         db.delete("daily_usage", null, null);
         db.delete("manual_spans", null, null);
+        db.delete("activity_history", null, null);
         db.delete("growth_pending", null, null);
         db.delete("growth_progress", null, null);
         db.delete("growth_selections", null, null);
@@ -155,6 +191,10 @@ final class BackupData {
             Object[] values = new Object[6];
             for (int j = 0; j < values.length; j++) values[j] = row.get(j);
             db.execSQL("INSERT INTO daily_usage VALUES(?,?,?,?,?,?)", values);
+        }
+        for (int i = 0; i < activity.length(); i++) {
+            JSONArray row = activity.getJSONArray(i);
+            ActivityHistory.restore(db, row.getString(0), row.getLong(1), row.getLong(2), row.getString(3), row.getInt(4));
         }
         for (Map.Entry<Constellation, GrowthStore.Progress> entry : progress.entrySet()) {
             GrowthStore.Progress value = entry.getValue();

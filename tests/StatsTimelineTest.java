@@ -18,6 +18,7 @@ public final class StatsTimelineTest {
     public static void main(String[] args) {
         classifyOverlaps();
         classifyPauseAcrossMidnight();
+        keepBookedTimeWhenEntertainmentReplacesStudy();
         splitCalendarDays();
         detectClockChanges();
         testStarBoundaries();
@@ -69,7 +70,7 @@ public final class StatsTimelineTest {
                 new Manual(resumed, 5 * MINUTE, StatsTimeline.STUDY));
         Map<LocalDate, Long> automatic = new LinkedHashMap<>();
         StatsTimeline.classify(new Span(0, 5 * MINUTE, StatsTimeline.STUDY_APP), start, sessions,
-                (day, from, end, auto, play, replaced) -> {
+                (day, from, end, auto, play, replaced, anchor) -> {
                     if (auto) automatic.merge(day, end - from, Long::sum);
                 });
         equal(MINUTE, automatic.get(LocalDate.of(2026, 12, 31)));
@@ -86,6 +87,22 @@ public final class StatsTimelineTest {
         if (!first.agreesWith(new Moment(2000, 11000, SHANGHAI))) throw new AssertionError("Stable clock");
         if (first.agreesWith(new Moment(2000, 8000, SHANGHAI))) throw new AssertionError("Clock rollback");
         if (first.agreesWith(new Moment(2000, 11000, ZoneId.of("UTC")))) throw new AssertionError("Timezone change");
+    }
+
+    private static void keepBookedTimeWhenEntertainmentReplacesStudy() {
+        long wall = Instant.parse("2026-12-31T15:59:00Z").toEpochMilli();
+        Moment study = new Moment(0, wall, SHANGHAI);
+        Moment observed = new Moment(0, wall + 900, ZoneId.of("UTC"));
+        Manual session = new Manual(study, 2 * MINUTE, StatsTimeline.STUDY);
+        Map<LocalDate, Long> starts = new LinkedHashMap<>();
+        StatsTimeline.classify(new Span(0, 2 * MINUTE, StatsTimeline.ENTERTAINMENT_APP),
+                observed, Collections.singletonList(session), (day, from, end, auto, play, replaced, anchor) -> {
+                    if (auto || !play || replaced != StatsTimeline.STUDY) throw new AssertionError("Wrong correction");
+                    equal(MINUTE, end - from);
+                    starts.put(day, anchor.wallAt(from));
+                });
+        equal(wall, starts.get(LocalDate.of(2026, 12, 31)));
+        equal(wall + MINUTE, starts.get(LocalDate.of(2027, 1, 1)));
     }
 
     private static void testStarBoundaries() {
@@ -112,7 +129,7 @@ public final class StatsTimelineTest {
             this.rest = rest;
         }
 
-        void add(LocalDate day, long from, long end, boolean automatic, boolean play, int replacedPhase) {
+        void add(LocalDate day, long from, long end, boolean automatic, boolean play, int replacedPhase, Moment anchor) {
             long millis = end - from;
             if (automatic) autoStudy += millis;
             if (play) entertainment += millis;

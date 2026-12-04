@@ -111,7 +111,8 @@ final class BackupFlow {
                 dismiss();
                 if (activity.isFinishing() || activity.isDestroyed()) return;
                 new AlertDialog.Builder(activity).setTitle("恢复备份")
-                        .setMessage("文件包含 " + backup.days.length() + " 天统计、" + backup.ruleCount()
+                        .setMessage("文件包含 " + backup.days.length() + " 天统计、" + backup.activity.length()
+                                + " 段活动明细、" + backup.ruleCount()
                                 + " 条 App 规则，以及星座进度和设置。恢复会替换本机这些数据，并关闭后台提醒和悬浮按钮。")
                         .setNegativeButton("取消", null)
                         .setPositiveButton("替换并恢复", (dialog, which) -> replace(backup)).show();

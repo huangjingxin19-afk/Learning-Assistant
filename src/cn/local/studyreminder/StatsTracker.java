@@ -46,7 +46,7 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     private StatsTracker(Context context) {
-        super(context, "usage-history.db", null, 3);
+        super(context, "usage-history.db", null, 4);
         this.context = context;
         prefs = Reminders.prefs(context);
         boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
@@ -77,14 +77,16 @@ final class StatsTracker extends SQLiteOpenHelper {
                 + " first_day TEXT NOT NULL, classification_version INTEGER NOT NULL)");
         GrowthStore.create(db);
         createRestoreTable(db);
+        ActivityHistory.create(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion < 1 || oldVersion > 2 || newVersion != 3) {
+        if (oldVersion < 1 || oldVersion > 3 || newVersion != 4) {
             throw new IllegalStateException("No migration from history version " + oldVersion);
         }
         if (oldVersion == 1) GrowthStore.create(db);
-        createRestoreTable(db);
+        if (oldVersion < 3) createRestoreTable(db);
+        ActivityHistory.create(db);
     }
 
     private static void createRestoreTable(SQLiteDatabase db) {
@@ -240,7 +242,11 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     void query(LocalDate from, LocalDate endExclusive, Consumer<Snapshot> callback) {
-        fetch(null, db -> readDays(db, from, endExclusive), callback);
+        fetch(null, db -> readDays(db, from, endExclusive, 0), callback);
+    }
+
+    void queryDay(LocalDate day, LocalDate endExclusive, int limit, Consumer<Snapshot> callback) {
+        fetch(null, db -> readDays(db, day, endExclusive, limit), callback);
     }
 
     void queryHistory(LocalDate today, Consumer<History> callback) {
@@ -335,10 +341,13 @@ final class StatsTracker extends SQLiteOpenHelper {
                 return;
             }
             long end = Math.min(at.elapsed, deadline);
-            StatsTimeline.byDay(anchor, booked, end, (day, millis) -> {
+            StatsTimeline.byDayRange(anchor, booked, end, (day, from, until) -> {
+                long millis = until - from;
                 Day delta = day(changes, day);
                 if (phase == StatsTimeline.STUDY) delta.manualStudy += millis;
                 else delta.rest += millis;
+                ActivityHistory.book(db, boot, day, anchor, from, until,
+                        phase == StatsTimeline.STUDY ? ActivityHistory.MANUAL_STUDY : ActivityHistory.REST);
             });
             if (phase == StatsTimeline.STUDY) growth.attribute(db, booked, end, 1, at.elapsed);
             db.execSQL("UPDATE manual_spans SET booked=?, active=? WHERE id=?",
@@ -370,15 +379,23 @@ final class StatsTracker extends SQLiteOpenHelper {
             long start = Math.max(consumed, span.start);
             if (span.end <= start) continue;
             StatsTimeline.classify(new Span(start, span.end, span.app), at, manual,
-                    (date, from, end, auto, entertainment, replaced) -> {
+                    (date, from, end, auto, entertainment, replaced, anchor) -> {
                 long millis = end - from;
                 Day delta = day(changes, date);
                 delta.observed += millis;
                 if (auto) {
                     delta.autoStudy += millis;
                     growth.attribute(db, from, end, 1, at.elapsed);
+                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.AUTO_STUDY);
                 }
-                if (entertainment) delta.entertainment += millis;
+                if (entertainment) {
+                    delta.entertainment += millis;
+                    if (replaced != StatsTimeline.IDLE) {
+                        ActivityHistory.removeOverlap(db, boot, from, end,
+                                replaced == StatsTimeline.STUDY ? ActivityHistory.MANUAL_STUDY : ActivityHistory.REST);
+                    }
+                    ActivityHistory.book(db, boot, date, anchor, from, end, ActivityHistory.ENTERTAINMENT);
+                }
                 if (replaced == StatsTimeline.STUDY) {
                     delta.manualStudy -= millis;
                     growth.attribute(db, from, end, -1, at.elapsed);
@@ -447,7 +464,7 @@ final class StatsTracker extends SQLiteOpenHelper {
         }
     }
 
-    private static Snapshot readDays(SQLiteDatabase db, LocalDate from, LocalDate endExclusive) {
+    private static Snapshot readDays(SQLiteDatabase db, LocalDate from, LocalDate endExclusive, int activityLimit) {
         LocalDate first = from;
         try (Cursor metadata = db.rawQuery("SELECT first_day FROM stats_metadata WHERE id=1", null)) {
             if (metadata.moveToFirst()) first = LocalDate.parse(metadata.getString(0));
@@ -466,7 +483,12 @@ final class StatsTracker extends SQLiteOpenHelper {
                 days.put(LocalDate.parse(rows.getString(0)), day);
             }
         }
-        return new Snapshot(first, days);
+        ActivityHistory.Page activity = null;
+        if (activityLimit > 0) {
+            activity = from.isBefore(endExclusive) ? ActivityHistory.read(db, from, activityLimit)
+                    : ActivityHistory.Page.EMPTY;
+        }
+        return new Snapshot(first, days, activity);
     }
 
     static final class Day {
@@ -490,10 +512,12 @@ final class StatsTracker extends SQLiteOpenHelper {
     static final class Snapshot {
         final LocalDate firstDay;
         final Map<LocalDate, Day> days;
+        final ActivityHistory.Page activity;
 
-        Snapshot(LocalDate firstDay, Map<LocalDate, Day> days) {
+        Snapshot(LocalDate firstDay, Map<LocalDate, Day> days, ActivityHistory.Page activity) {
             this.firstDay = firstDay;
             this.days = days;
+            this.activity = activity;
         }
     }
 }

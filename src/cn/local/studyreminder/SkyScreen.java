@@ -19,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Consumer;
 import cn.local.studyreminder.StatsTracker.Day;
 import cn.local.studyreminder.StatsTracker.History;
 import cn.local.studyreminder.StatsTracker.HistoryYear;
@@ -38,6 +39,8 @@ final class SkyScreen {
     private LinearLayout annualEmpty;
     private TextView annualEmptyMessage;
     private TextView study, breakdown, other, coverage;
+    private DayActivityView dayActivity;
+    private int activityLimit;
     private TextView historyDays, historyStatus;
     private LinearLayout historyYears;
     private final Map<Integer, TextView> historyRows = new LinkedHashMap<>();
@@ -143,6 +146,7 @@ final class SkyScreen {
         galaxy = null;
         annualEmpty = null;
         annualEmptyMessage = null;
+        dayActivity = null;
         if (selection.range == Range.YEAR) {
             galaxy = new AnnualGalaxyView(activity, index -> open(periods.get(index)));
             root.addView(galaxy, new LinearLayout.LayoutParams(-1, activity.dp(350)));
@@ -155,6 +159,13 @@ final class SkyScreen {
         breakdown = activity.label(totals, "");
         other = activity.label(totals, "");
         coverage = activity.label(totals, "");
+        if (selection.range == Range.DAY) {
+            activityLimit = DayActivityView.PAGE_SIZE;
+            dayActivity = new DayActivityView(activity, root, () -> {
+                activityLimit += DayActivityView.PAGE_SIZE;
+                load(from, until);
+            });
+        }
         if (selection.range == Range.YEAR) addAnnualEmpty();
         if (!periods.isEmpty()) {
             LinearLayout datesList = activity.card(root, MainActivity.SURFACE);
@@ -267,14 +278,19 @@ final class SkyScreen {
         int request = revision;
         LocalDate tomorrow = renderedToday.plusDays(1);
         LocalDate readUntil = until.isAfter(tomorrow) ? tomorrow : until;
-        tracker.query(from, readUntil, snapshot -> {
-            if (request != revision || !target.isAttachedToWindow()) return;
+        DayActivityView timeline = dayActivity;
+        int limit = activityLimit;
+        Consumer<Snapshot> callback = snapshot -> {
+            if (request != revision || !target.isAttachedToWindow() || limit != activityLimit) return;
             if (snapshot == null) {
                 study.setText("暂时无法读取学习记录");
+                if (timeline != null) timeline.loadFailed();
                 return;
             }
             update(snapshot, from, until);
-        });
+        };
+        if (timeline == null) tracker.query(from, readUntil, callback);
+        else tracker.queryDay(from, readUntil, limit, callback);
     }
 
     private void update(Snapshot snapshot, LocalDate from, LocalDate until) {
@@ -313,6 +329,7 @@ final class SkyScreen {
 
         if (selection.range == Range.DAY) {
             sky.showDay(from, total.study());
+            dayActivity.show(from, snapshot.activity, total);
             return;
         }
         List<LearningSkyView.Group> groups = new ArrayList<>();
