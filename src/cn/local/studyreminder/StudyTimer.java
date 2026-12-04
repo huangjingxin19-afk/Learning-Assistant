@@ -16,6 +16,9 @@ public final class StudyTimer extends BroadcastReceiver {
     static final String END = "end";
     private static final String REMAINING = "pausedStudyMillis";
     private static final String TIMER_BOOT = "studyTimerBoot";
+    static final String COUNT_UP = "studyCountUp";
+    private static final String COUNTED = "studyCountedMillis";
+    private static final String STARTED = "studyCountStarted";
     static final String TRANSITION = "studyTimerTransition";
     static final String STUDY_MINUTES = "studyMinutes";
     static final String REST_MINUTES = "restMinutes";
@@ -30,36 +33,28 @@ public final class StudyTimer extends BroadcastReceiver {
     private static volatile boolean transitionQueued;
     private static volatile boolean liveTransition;
 
-    static void start(Context context, int studyMinutes, int restMinutes) {
+    static void start(Context context) {
         SharedPreferences prefs = Reminders.prefs(context);
-        if (BackupFlow.restoring || prefs.contains(BackupData.PENDING)
-                || prefs.contains(TRANSITION) || prefs.getInt(PHASE, IDLE) != IDLE) return;
-        prefs.edit().putInt(STUDY_MINUTES, studyMinutes)
-                .putInt(REST_MINUTES, restMinutes).apply();
-        setPhase(context, STUDY, studyMinutes);
-        Reminders.cancelJumps(context);
+        if (transitionQueued || prefs.contains(TRANSITION) || prefs.getInt(PHASE, IDLE) != IDLE) return;
+        boolean countUp = countUp(prefs);
+        long amount = countUp ? 0 : studyMinutes(prefs) * 60000L;
+        requestTransition(context, prefs, StatsTracker.now(), STUDY, countUp, amount);
     }
 
-    private static void setPhase(Context context, int phase, int minutes) {
+    private static void startRest(Context context, int minutes) {
         StatsTimeline.Moment at = StatsTracker.now();
         long end = at.elapsed + minutes * 60000L;
         StatsTracker tracker = StatsTracker.get(context);
-        tracker.phaseChanged(at, phase, end);
-        Reminders.prefs(context).edit().putInt(PHASE, phase).putLong(END, end)
+        tracker.phaseChanged(at, REST, end);
+        Reminders.prefs(context).edit().putInt(PHASE, REST).putLong(END, end)
                 .putInt(TIMER_BOOT, tracker.boot).remove(REMAINING).apply();
         schedule(context, end);
     }
 
     static void stop(Context context) {
-        if (Reminders.prefs(context).contains(TRANSITION)) return;
-        endRound(context);
-    }
-
-    private static void endRound(Context context) {
-        StatsTracker.get(context).phaseChanged(StatsTracker.now(), IDLE, 0);
-        Reminders.prefs(context).edit().remove(PHASE).remove(END).remove(REMAINING)
-                .remove(TRANSITION).remove(TIMER_BOOT).apply();
-        context.getSystemService(AlarmManager.class).cancel(pending(context));
+        SharedPreferences prefs = Reminders.prefs(context);
+        if (transitionQueued || prefs.contains(TRANSITION) || prefs.getInt(PHASE, IDLE) == IDLE) return;
+        requestTransition(context, prefs, StatsTracker.now(), IDLE, false, 0);
     }
 
     static boolean remindersPaused(SharedPreferences prefs) {
@@ -67,37 +62,57 @@ public final class StudyTimer extends BroadcastReceiver {
         return phase == STUDY || phase == REST;
     }
 
-    static long remainingMillis(SharedPreferences prefs) {
-        return prefs.getInt(PHASE, IDLE) == PAUSED ? prefs.getLong(REMAINING, 0)
+    static boolean countUp(SharedPreferences prefs) { return prefs.getBoolean(COUNT_UP, false); }
+
+    static int studyMinutes(SharedPreferences prefs) { return prefs.getInt(STUDY_MINUTES, DEFAULT_STUDY_MINUTES); }
+
+    static int restMinutes(SharedPreferences prefs) { return prefs.getInt(REST_MINUTES, DEFAULT_REST_MINUTES); }
+
+    static long displaySeconds(SharedPreferences prefs, int phase) {
+        if (countUp(prefs) && phase != REST) {
+            if (phase == IDLE) return 0;
+            long millis = phase == PAUSED ? prefs.getLong(COUNTED, 0)
+                    : countedMillis(prefs, SystemClock.elapsedRealtime());
+            return millis / 1000;
+        }
+        if (phase == IDLE) return studyMinutes(prefs) * 60L;
+        long remaining = phase == PAUSED ? prefs.getLong(REMAINING, 0)
                 : Math.max(0, prefs.getLong(END, 0) - SystemClock.elapsedRealtime());
+        return (remaining + 999) / 1000;
+    }
+
+    private static long countedMillis(SharedPreferences prefs, long now) {
+        return prefs.getLong(COUNTED, 0) + Math.max(0, now - prefs.getLong(STARTED, now));
     }
 
     static void pause(Context context) {
         SharedPreferences prefs = Reminders.prefs(context);
         if (transitionQueued || prefs.contains(TRANSITION) || prefs.getInt(PHASE, IDLE) != STUDY) return;
         StatsTimeline.Moment at = StatsTracker.now();
-        long remaining = prefs.getLong(END, 0) - at.elapsed;
-        if (remaining <= 0) {
+        boolean countUp = countUp(prefs);
+        long amount = countUp ? countedMillis(prefs, at.elapsed) : prefs.getLong(END, 0) - at.elapsed;
+        if (!countUp && amount <= 0) {
             advanceIfDue(context);
             return;
         }
-        requestTransition(context, prefs, at, PAUSED, remaining);
+        requestTransition(context, prefs, at, PAUSED, countUp, amount);
     }
 
     static void resume(Context context) {
         SharedPreferences prefs = Reminders.prefs(context);
         if (transitionQueued || prefs.contains(TRANSITION) || prefs.getInt(PHASE, IDLE) != PAUSED) return;
-        long remaining = prefs.getLong(REMAINING, 0);
-        if (remaining > 0) requestTransition(context, prefs, StatsTracker.now(), STUDY, remaining);
+        boolean countUp = countUp(prefs);
+        long amount = prefs.getLong(countUp ? COUNTED : REMAINING, 0);
+        if (countUp || amount > 0) requestTransition(context, prefs, StatsTracker.now(), STUDY, countUp, amount);
     }
 
     private static void requestTransition(Context context, SharedPreferences prefs, StatsTimeline.Moment at,
-                                          int phase, long remaining) {
+                                          int phase, boolean countUp, long amount) {
         if (BackupFlow.restoring || prefs.contains(BackupData.PENDING)) return;
         liveTransition = true;
         transitionQueued = true;
         StatsTracker tracker = StatsTracker.get(context);
-        TimerChange change = new TimerChange(tracker.boot, at, phase, remaining);
+        TimerChange change = new TimerChange(tracker.boot, at, phase, countUp, amount);
         if (!prefs.edit().putString(TRANSITION, change.encode()).commit()) {
             prefs.edit().remove(TRANSITION).apply();
             liveTransition = false;
@@ -123,17 +138,27 @@ public final class StudyTimer extends BroadcastReceiver {
     static void finishTransition(Context context, TimerChange change, int boot) {
         SharedPreferences prefs = Reminders.prefs(context);
         SharedPreferences.Editor edit = prefs.edit().remove(TRANSITION);
-        if (change.boot != boot) {
-            edit.remove(END).remove(TIMER_BOOT);
-            if (prefs.getInt(PHASE, IDLE) != PAUSED) edit.remove(PHASE).remove(REMAINING);
+        if (change.boot != boot || change.phase == IDLE) {
+            cancelAlarm(context);
+            edit.remove(END).remove(TIMER_BOOT).remove(STARTED);
+            if (change.phase == IDLE || prefs.getInt(PHASE, IDLE) != PAUSED) {
+                edit.remove(PHASE).remove(REMAINING).remove(COUNTED);
+            }
         } else if (change.phase == PAUSED) {
-            context.getSystemService(AlarmManager.class).cancel(pending(context));
-            edit.putInt(PHASE, PAUSED).putLong(REMAINING, change.remaining).remove(END);
+            cancelAlarm(context);
+            edit.putInt(PHASE, PAUSED).remove(END).remove(STARTED);
+            if (change.countUp) edit.putLong(COUNTED, change.amount).remove(REMAINING);
+            else edit.putLong(REMAINING, change.amount).remove(COUNTED);
         } else {
-            schedule(context, change.deadline());
             Reminders.cancelJumps(context);
-            edit.putInt(PHASE, STUDY).putLong(END, change.deadline())
-                    .putInt(TIMER_BOOT, boot).remove(REMAINING);
+            edit.putInt(PHASE, STUDY).putInt(TIMER_BOOT, boot).remove(REMAINING);
+            if (change.countUp) {
+                cancelAlarm(context);
+                edit.remove(END).putLong(STARTED, change.at.elapsed).putLong(COUNTED, change.amount);
+            } else {
+                schedule(context, change.deadline());
+                edit.putLong(END, change.deadline()).remove(STARTED).remove(COUNTED);
+            }
         }
         if (!edit.commit()) {
             prefs.edit().putString(TRANSITION, change.encode()).apply();
@@ -144,32 +169,40 @@ public final class StudyTimer extends BroadcastReceiver {
     static final class TimerChange {
         final int boot, phase;
         final StatsTimeline.Moment at;
-        final long remaining;
+        final boolean countUp;
+        final long amount;
 
-        TimerChange(int boot, StatsTimeline.Moment at, int phase, long remaining) {
+        TimerChange(int boot, StatsTimeline.Moment at, int phase, boolean countUp, long amount) {
             this.boot = boot;
             this.at = at;
             this.phase = phase;
-            this.remaining = remaining;
+            this.countUp = countUp;
+            this.amount = amount;
         }
 
-        long deadline() { return at.elapsed + remaining; }
+        // Manual statistics can book an open span without requiring a scheduled Android alarm.
+        long deadline() { return countUp ? Long.MAX_VALUE : at.elapsed + amount; }
 
         String encode() {
-            return boot + "|" + at.elapsed + "|" + at.wall + "|" + at.zone.getId() + "|" + phase + "|" + remaining;
+            return boot + "|" + at.elapsed + "|" + at.wall + "|" + at.zone.getId() + "|" + phase + "|" + amount
+                    + "|" + countUp;
         }
 
         static TimerChange decode(String value) {
             String[] parts = value.split("\\|");
             return new TimerChange(Integer.parseInt(parts[0]), new StatsTimeline.Moment(Long.parseLong(parts[1]),
                     Long.parseLong(parts[2]), ZoneId.of(parts[3])), Integer.parseInt(parts[4]),
-                    Long.parseLong(parts[5]));
+                    parts.length > 6 && Boolean.parseBoolean(parts[6]), Long.parseLong(parts[5]));
         }
     }
 
     private static PendingIntent pending(Context context) {
         return PendingIntent.getBroadcast(context, 1, new Intent(context, StudyTimer.class)
                 .setAction(ALARM), PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private static void cancelAlarm(Context context) {
+        context.getSystemService(AlarmManager.class).cancel(pending(context));
     }
 
     private static void schedule(Context context, long end) {
@@ -192,10 +225,17 @@ public final class StudyTimer extends BroadcastReceiver {
             return;
         }
         int phase = prefs.getInt(PHASE, IDLE);
+        if (phase == STUDY && countUp(prefs)) {
+            int boot = StatsTracker.get(context).boot;
+            if (prefs.getInt(TIMER_BOOT, -1) != boot || prefs.getLong(STARTED, 0) > SystemClock.elapsedRealtime()) {
+                stop(context);
+            }
+            return;
+        }
         if ((phase != STUDY && phase != REST) || SystemClock.elapsedRealtime() < prefs.getLong(END, 0)) return;
         if (phase == STUDY) {
-            int rest = prefs.getInt(REST_MINUTES, DEFAULT_REST_MINUTES);
-            setPhase(context, REST, rest);
+            int rest = restMinutes(prefs);
+            startRest(context, rest);
             Reminders.post(context, 20, "学习时间到了", "休息 " + rest + " 分钟，起来活动一下。");
         } else {
             stop(context);
@@ -222,18 +262,18 @@ public final class StudyTimer extends BroadcastReceiver {
         SharedPreferences prefs = Reminders.prefs(context);
         int boot = StatsTracker.get(context).boot;
         String queued = prefs.getString(TRANSITION, null);
-        if (queued != null && TimerChange.decode(queued).boot == boot && boot >= 0) {
+        if (queued != null) {
             advanceIfDue(context);
         } else if (prefs.getInt(PHASE, IDLE) == PAUSED) {
             // A frozen duration is independent of the device's elapsed-realtime clock.
-            prefs.edit().remove(TRANSITION).remove(END).remove(TIMER_BOOT).apply();
+            prefs.edit().remove(END).remove(TIMER_BOOT).remove(STARTED).apply();
         } else if (boot >= 0 && prefs.getInt(TIMER_BOOT, -1) == boot && remindersPaused(prefs)) {
             // Android 15 can also deliver BOOT_COMPLETED after a force-stopped app is reopened.
             advanceIfDue(context);
             long end = prefs.getLong(END, 0);
             if (end > SystemClock.elapsedRealtime() && remindersPaused(prefs)) schedule(context, end);
         } else {
-            endRound(context);
+            stop(context);
         }
     }
 }

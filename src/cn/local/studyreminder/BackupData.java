@@ -163,6 +163,7 @@ final class BackupData {
         JSONObject settings = new JSONObject();
         Map<String, ?> saved = prefs.getAll();
         for (String key : MINUTE_KEYS) if (saved.containsKey(key)) settings.put(key, saved.get(key));
+        if (StudyTimer.countUp(prefs)) settings.put(StudyTimer.COUNT_UP, true);
         settings.put("members", new JSONArray(EntertainmentGroup.members(prefs)));
         JSONObject rules = new JSONObject();
         for (Map.Entry<String, ?> value : saved.entrySet()) {
@@ -217,6 +218,8 @@ final class BackupData {
             if (settings.has(key)) edit.putInt(key, settings.getInt(key));
             else edit.remove(key);
         }
+        if (settings.optBoolean(StudyTimer.COUNT_UP)) edit.putBoolean(StudyTimer.COUNT_UP, true);
+        else edit.remove(StudyTimer.COUNT_UP);
         Set<String> members = new HashSet<>();
         JSONArray groups = settings.getJSONArray("members");
         for (int i = 0; i < groups.length(); i++) members.add(groups.getString(i));
@@ -231,6 +234,9 @@ final class BackupData {
     }
 
     private static void validateSettings(JSONObject settings) throws JSONException {
+        if (settings.has(StudyTimer.COUNT_UP) && !(settings.get(StudyTimer.COUNT_UP) instanceof Boolean)) {
+            throw new JSONException("Invalid timer mode");
+        }
         for (String key : MINUTE_KEYS) {
             if (!settings.has(key)) continue;
             long minutes = integer(settings.get(key));

@@ -30,6 +30,8 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -49,6 +51,7 @@ import java.util.Set;
 import cn.local.studyreminder.AppPicker.Entry;
 
 public final class MainActivity extends Activity {
+    static final String TIMER_ENTRY = "openStudyTimer";
     private static final int HOME = 0, RULES = 1, SKY = 2, SETTINGS = 3, FOCUS = 4;
     private static final int BACKGROUND = 0xfff5f7f4;
     static final int SURFACE = 0xffffffff;
@@ -98,6 +101,18 @@ public final class MainActivity extends Activity {
         backup = new BackupFlow(this);
         Reminders.createChannels(this);
         if (state != null) page = state.getInt("page", HOME);
+        else if (consumeTimerEntry(getIntent())) page = FOCUS;
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (consumeTimerEntry(intent)) navigate(FOCUS);
+    }
+
+    private boolean consumeTimerEntry(Intent intent) {
+        if (!intent.getBooleanExtra(TIMER_ENTRY, false)) return false;
+        intent.removeExtra(TIMER_ENTRY);
+        return true;
     }
 
     @Override public void onResume() {
@@ -313,21 +328,27 @@ public final class MainActivity extends Activity {
                 timerColor = fill;
             }
             timerPhase.setTextColor(phase == StudyTimer.REST ? REST_INK : GREEN);
-            long seconds = active
-                    ? (StudyTimer.remainingMillis(prefs) + 999) / 1000
-                    : studyMinutes() * 60L;
-            updateText(timerStatus, String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60));
+            boolean countUp = StudyTimer.countUp(prefs);
+            long seconds = StudyTimer.displaySeconds(prefs, phase);
+            String clock = seconds >= 3600
+                    ? String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+                    : String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
+            updateText(timerStatus, clock);
             if (page == HOME) timerStatus.setContentDescription(timerStatus.getText() + "，打开专注详情");
             updateText(timerPhase, phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中"
                     : paused ? "学习已暂停" : "学习计时");
-            updateText(timerDetail, changing ? "正在保存计时状态…" : paused ? "已保留剩余时间"
-                    : remindersPaused ? "App 使用提醒已暂停"
-                    : "学习 " + studyMinutes() + " 分钟  ·  休息 " + restMinutes() + " 分钟");
+            updateText(timerDetail, changing ? "正在保存计时状态…"
+                    : paused ? (countUp ? "已保留累计计时" : "已保留剩余时间")
+                    : remindersPaused ? (countUp ? "正计时  ·  App 使用提醒已暂停" : "App 使用提醒已暂停")
+                    : countUp ? "正计时  ·  手动结束本轮"
+                    : "学习 " + StudyTimer.studyMinutes(prefs) + " 分钟  ·  休息 " + StudyTimer.restMinutes(prefs) + " 分钟");
             startStudy.setVisibility(active ? View.GONE : View.VISIBLE);
             adjustStudy.setVisibility(startStudy.getVisibility());
             pauseStudy.setVisibility(phase == StudyTimer.STUDY ? View.VISIBLE : View.GONE);
             resumeStudy.setVisibility(paused ? View.VISIBLE : View.GONE);
             endStudy.setVisibility(active ? View.VISIBLE : View.GONE);
+            startStudy.setEnabled(!changing);
+            adjustStudy.setEnabled(!changing);
             pauseStudy.setEnabled(!changing);
             resumeStudy.setEnabled(!changing);
             endStudy.setEnabled(!changing);
@@ -694,40 +715,77 @@ public final class MainActivity extends Activity {
     }
 
     private void studyDialog() {
+        ScrollView scroll = new ScrollView(this);
         LinearLayout form = column();
-        EditText work = minutes(form, "学习（分钟）", studyMinutes());
-        EditText rest = minutes(form, "休息（分钟）", restMinutes());
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("调整学习与休息时长").setView(form)
+        form.setPadding(dp(24), dp(8), dp(24), dp(8));
+        scroll.addView(form);
+        RadioGroup modes = new RadioGroup(this);
+        form.addView(modes);
+        int countdown = addTimerMode(modes, "倒计时");
+        int countUp = addTimerMode(modes, "正计时");
+
+        LinearLayout lengths = column();
+        form.addView(lengths);
+        LinearLayout presets = new LinearLayout(this);
+        lengths.addView(presets);
+        EditText work = minutes(lengths, "学习（分钟）", StudyTimer.studyMinutes(prefs));
+        EditText rest = minutes(lengths, "休息（分钟）", StudyTimer.restMinutes(prefs));
+        addTimerPreset(presets, work, rest, 25, 5);
+        addTimerPreset(presets, work, rest, 50, 10);
+        addTimerPreset(presets, work, rest, 90, 15);
+
+        modes.setOnCheckedChangeListener((group, checked) ->
+                lengths.setVisibility(checked == countUp ? View.GONE : View.VISIBLE));
+        modes.check(StudyTimer.countUp(prefs) ? countUp : countdown);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("计时设置").setView(scroll)
                 .setNegativeButton("取消", null).setPositiveButton("保存", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            int studyMinutes = readMinutes(work);
-            int restMinutes = readMinutes(rest);
-            if (studyMinutes == 0 || restMinutes == 0) return;
+            boolean selectedCountUp = modes.getCheckedRadioButtonId() == countUp;
             StudyTimer.advanceIfDue(this);
-            if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE) {
-                prefs.edit().putInt(StudyTimer.STUDY_MINUTES, studyMinutes)
-                        .putInt(StudyTimer.REST_MINUTES, restMinutes).apply();
-            } else {
-                Toast.makeText(this, "请结束本轮后再调整时长。", Toast.LENGTH_SHORT).show();
+            if (prefs.contains(StudyTimer.TRANSITION) || prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) != StudyTimer.IDLE) {
+                Toast.makeText(this, "请结束本轮后再调整计时。", Toast.LENGTH_SHORT).show();
+                dialog.dismiss();
+                return;
             }
+            SharedPreferences.Editor edit = prefs.edit().putBoolean(StudyTimer.COUNT_UP, selectedCountUp);
+            if (!selectedCountUp) {
+                int study = readMinutes(work);
+                int pause = readMinutes(rest);
+                if (study == 0 || pause == 0) return;
+                edit.putInt(StudyTimer.STUDY_MINUTES, study).putInt(StudyTimer.REST_MINUTES, pause);
+            }
+            edit.apply();
             dialog.dismiss();
             refreshStatus();
         });
     }
 
-    private int studyMinutes() {
-        return prefs.getInt(StudyTimer.STUDY_MINUTES, StudyTimer.DEFAULT_STUDY_MINUTES);
+    private int addTimerMode(RadioGroup modes, String text) {
+        RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        button.setText(text);
+        button.setMinHeight(dp(48));
+        modes.addView(button);
+        return button.getId();
     }
 
-    private int restMinutes() {
-        return prefs.getInt(StudyTimer.REST_MINUTES, StudyTimer.DEFAULT_REST_MINUTES);
+    private void addTimerPreset(LinearLayout parent, EditText work, EditText rest, int studyMinutes, int restMinutes) {
+        Button preset = control(studyMinutes + "/" + restMinutes, PALE_GREEN, GREEN, () -> {
+            work.setText(String.valueOf(studyMinutes));
+            rest.setText(String.valueOf(restMinutes));
+        });
+        preset.setContentDescription("学习 " + studyMinutes + " 分钟，休息 " + restMinutes + " 分钟");
+        preset.setPadding(dp(4), dp(8), dp(4), dp(8));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+        params.setMarginEnd(dp(4));
+        parent.addView(preset, params);
     }
 
     private void startStudyNow() {
-        if (!Reminders.canNotify(this)) {
+        if (!StudyTimer.countUp(prefs) && !Reminders.canNotify(this)) {
             requestNotifications();
         } else if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE) {
-            StudyTimer.start(this, studyMinutes(), restMinutes());
+            StudyTimer.start(this);
             refreshStatus();
         }
     }

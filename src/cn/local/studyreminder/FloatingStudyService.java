@@ -182,13 +182,11 @@ public final class FloatingStudyService extends Service {
             Toast.makeText(this, "本轮计时仍在进行", Toast.LENGTH_SHORT).show();
             return;
         }
-        if (!Reminders.canNotify(this)) {
+        if (!StudyTimer.countUp(prefs) && !Reminders.canNotify(this)) {
             Toast.makeText(this, "请先开启学习休息提醒的通知权限", Toast.LENGTH_SHORT).show();
             return;
         }
-        StudyTimer.start(this,
-                prefs.getInt(StudyTimer.STUDY_MINUTES, StudyTimer.DEFAULT_STUDY_MINUTES),
-                prefs.getInt(StudyTimer.REST_MINUTES, StudyTimer.DEFAULT_REST_MINUTES));
+        StudyTimer.start(this);
     }
 
     private Point availableSize() {

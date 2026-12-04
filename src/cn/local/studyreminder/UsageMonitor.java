@@ -82,7 +82,7 @@ public final class UsageMonitor extends Service {
         else registerReceiver(screen, filter);
         Reminders.createChannels(this);
         startForeground(10, Reminders.notification(this, Reminders.STATUS, "App 使用提醒已开启",
-                "点此管理计时规则").setOngoing(true).build());
+                "点此管理计时规则").addAction(Reminders.timerAction(this)).setOngoing(true).build());
         running = true;
         lastSuccessfulSample = 0;
         queryUnavailable = false;

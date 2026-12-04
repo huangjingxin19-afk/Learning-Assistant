@@ -204,7 +204,7 @@ final class StatsTracker extends SQLiteOpenHelper {
         if (pending == null) return;
         StudyTimer.TimerChange change = StudyTimer.TimerChange.decode(pending);
         if (change.boot == boot) transaction(db, change.at, () -> {
-            if (change.phase == StudyTimer.PAUSED) {
+            if (change.phase == StudyTimer.PAUSED || change.phase == StudyTimer.IDLE) {
                 changeManualPhase(db, change.at, StatsTimeline.IDLE, 0);
                 return;
             }

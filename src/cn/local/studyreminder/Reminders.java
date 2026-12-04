@@ -61,6 +61,14 @@ final class Reminders {
                 .setContentTitle(title).setContentText(message).setContentIntent(open);
     }
 
+    static Notification.Action timerAction(Context context) {
+        Intent intent = new Intent(context, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.TIMER_ENTRY, true);
+        PendingIntent open = PendingIntent.getActivity(context, 2, intent, PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Action.Builder(R.drawable.ic_bell, "打开计时", open).build();
+    }
+
     static void post(Context context, int id, String title, String message) {
         if (!canNotify(context)) return;
         context.getSystemService(NotificationManager.class).notify(id,
