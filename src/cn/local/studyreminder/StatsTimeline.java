@@ -1,0 +1,99 @@
+package cn.local.studyreminder;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.List;
+
+/** Converts reliable elapsed-time intervals to local calendar days. */
+final class StatsTimeline {
+    static final int IDLE = 0, STUDY = 1, REST = 2;
+    static final int UNKNOWN_APP = 0, STUDY_APP = 1, ENTERTAINMENT_APP = 2, DUAL_USE_APP = 3;
+    static final long CLOCK_TOLERANCE_MS = 1500;
+    static final long MAX_POLL_GAP_MS = 10000;
+    static final long STAR_UNIT_MS = 30 * 60 * 1000L;
+
+    private StatsTimeline() {}
+
+    static final class Moment {
+        final long elapsed;
+        final long wall;
+        final ZoneId zone;
+
+        Moment(long elapsed, long wall, ZoneId zone) {
+            this.elapsed = elapsed;
+            this.wall = wall;
+            this.zone = zone;
+        }
+
+        long wallAt(long time) { return wall + (time - elapsed); }
+
+        boolean agreesWith(Moment later) {
+            return zone.equals(later.zone)
+                    && Math.abs(wallAt(later.elapsed) - later.wall) <= CLOCK_TOLERANCE_MS;
+        }
+    }
+
+    static final class Span {
+        final long start;
+        final long end;
+        final int app;
+
+        Span(long start, long end, int app) {
+            this.start = start;
+            this.end = end;
+            this.app = app;
+        }
+    }
+
+    static final class Manual {
+        final Moment anchor;
+        final long end;
+        final int phase;
+
+        Manual(Moment anchor, long end, int phase) {
+            this.anchor = anchor;
+            this.end = end;
+            this.phase = phase;
+        }
+    }
+
+    interface DayConsumer { void add(LocalDate day, long millis); }
+    interface ObservationConsumer {
+        void add(LocalDate day, long millis, boolean automaticStudy, boolean entertainment, int replacedPhase);
+    }
+
+    static void byDay(Moment anchor, long from, long to, DayConsumer consumer) {
+        while (from < to) {
+            LocalDate day = Instant.ofEpochMilli(anchor.wallAt(from)).atZone(anchor.zone).toLocalDate();
+            long nextMidnight = day.plusDays(1).atStartOfDay(anchor.zone).toInstant().toEpochMilli();
+            long end = Math.min(to, anchor.elapsed + (nextMidnight - anchor.wall));
+            consumer.add(day, end - from);
+            from = end;
+        }
+    }
+
+    static void classify(Span span, Moment anchor, List<Manual> manual, ObservationConsumer consumer) {
+        long from = span.start;
+        for (Manual entry : manual) {
+            long begin = Math.max(from, entry.anchor.elapsed);
+            long end = Math.min(span.end, entry.end);
+            if (begin >= end) continue;
+            classifyPart(span.app, anchor, from, begin, IDLE, consumer);
+            classifyPart(span.app, entry.anchor, begin, end, entry.phase, consumer);
+            from = end;
+        }
+        classifyPart(span.app, anchor, from, span.end, IDLE, consumer);
+    }
+
+    private static void classifyPart(int app, Moment anchor, long from, long end, int phase,
+                                     ObservationConsumer consumer) {
+        boolean entertainment = app == ENTERTAINMENT_APP || (app == DUAL_USE_APP && phase != STUDY);
+        boolean automaticStudy = phase == IDLE && app == STUDY_APP;
+        byDay(anchor, from, end, (day, millis) ->
+                consumer.add(day, millis, automaticStudy, entertainment, entertainment ? phase : IDLE));
+    }
+
+    static long fullStars(long millis) { return millis / STAR_UNIT_MS; }
+    static float partialStar(long millis) { return (millis % STAR_UNIT_MS) / (float) STAR_UNIT_MS; }
+}

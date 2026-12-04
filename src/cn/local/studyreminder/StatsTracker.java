@@ -1,0 +1,287 @@
+package cn.local.studyreminder;
+
+import android.content.BroadcastReceiver;
+import android.content.ContentValues;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Log;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
+import cn.local.studyreminder.StatsTimeline.Manual;
+import cn.local.studyreminder.StatsTimeline.Moment;
+import cn.local.studyreminder.StatsTimeline.Span;
+
+final class StatsTracker extends SQLiteOpenHelper {
+    private static StatsTracker instance;
+    private final ExecutorService writer = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final int boot;
+
+    static synchronized StatsTracker get(Context context) {
+        if (instance == null) instance = new StatsTracker(context.getApplicationContext());
+        return instance;
+    }
+
+    private StatsTracker(Context context) {
+        super(context, "usage-history.db", null, 1);
+        boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
+        IntentFilter clock = new IntentFilter(Intent.ACTION_TIME_CHANGED);
+        clock.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override public void onReceive(Context ignored, Intent intent) {
+                recordObservation(now(), java.util.Collections.emptyList());
+            }
+        };
+        if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(receiver, clock, Context.RECEIVER_NOT_EXPORTED);
+        else context.registerReceiver(receiver, clock);
+    }
+
+    @Override public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE daily_usage (day TEXT PRIMARY KEY, manual_study INTEGER NOT NULL DEFAULT 0,"
+                + " auto_study INTEGER NOT NULL DEFAULT 0, rest INTEGER NOT NULL DEFAULT 0,"
+                + " entertainment INTEGER NOT NULL DEFAULT 0, observed INTEGER NOT NULL DEFAULT 0)");
+        db.execSQL("CREATE TABLE tracking_state (id INTEGER PRIMARY KEY CHECK (id=1), boot INTEGER NOT NULL,"
+                + " observed_until INTEGER NOT NULL)");
+        db.execSQL("CREATE TABLE manual_spans (id INTEGER PRIMARY KEY, boot INTEGER NOT NULL, phase INTEGER NOT NULL,"
+                + " started INTEGER NOT NULL, booked INTEGER NOT NULL, deadline INTEGER NOT NULL,"
+                + " wall INTEGER NOT NULL, zone TEXT NOT NULL, active INTEGER NOT NULL)");
+        db.execSQL("CREATE INDEX manual_spans_time ON manual_spans(boot, started)");
+        db.execSQL("CREATE UNIQUE INDEX manual_active ON manual_spans(active) WHERE active = 1");
+        db.execSQL("CREATE TABLE stats_metadata (id INTEGER PRIMARY KEY CHECK (id=1),"
+                + " first_day TEXT NOT NULL, classification_version INTEGER NOT NULL)");
+    }
+
+    @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        throw new IllegalStateException("No migration from history version " + oldVersion);
+    }
+
+    static Moment now() {
+        return new Moment(SystemClock.elapsedRealtime(), System.currentTimeMillis(), ZoneId.systemDefault());
+    }
+
+    void phaseChanged(Moment at, int phase, long deadline) {
+        submit(db -> {
+            Map<LocalDate, Day> changes = new LinkedHashMap<>();
+            advanceManual(db, at, changes);
+            db.execSQL("UPDATE manual_spans SET active=0 WHERE active=1");
+            if (phase != StatsTimeline.IDLE) openManual(db, at, phase, deadline);
+            writeDays(db, changes);
+        });
+    }
+
+    void recordObservation(Moment at, List<Span> spans) {
+        submit(db -> {
+            Map<LocalDate, Day> changes = new LinkedHashMap<>();
+            advanceManual(db, at, changes);
+            if (!spans.isEmpty()) recordSpans(db, at, spans, changes);
+            writeDays(db, changes);
+        });
+    }
+
+    void query(LocalDate from, LocalDate endExclusive, Consumer<Snapshot> callback) {
+        Moment at = now();
+        writer.execute(() -> {
+            Snapshot snapshot = null;
+            try {
+                SQLiteDatabase db = getWritableDatabase();
+                transaction(db, at, () -> {
+                    Map<LocalDate, Day> changes = new LinkedHashMap<>();
+                    advanceManual(db, at, changes);
+                    writeDays(db, changes);
+                });
+                snapshot = readDays(db, from, endExclusive);
+            } catch (RuntimeException error) {
+                Log.e("StudyStats", "Unable to read statistics", error);
+            }
+            Snapshot result = snapshot;
+            main.post(() -> callback.accept(result));
+        });
+    }
+
+    private interface Operation { void run(SQLiteDatabase db); }
+
+    private void submit(Operation operation) {
+        Moment submitted = now();
+        writer.execute(() -> {
+            try {
+                SQLiteDatabase db = getWritableDatabase();
+                transaction(db, submitted, () -> operation.run(db));
+            } catch (RuntimeException error) {
+                Log.e("StudyStats", "Unable to write statistics", error);
+            }
+        });
+    }
+
+    private void transaction(SQLiteDatabase db, Moment at, Runnable work) {
+        db.beginTransaction();
+        try {
+            String day = java.time.Instant.ofEpochMilli(at.wall).atZone(at.zone).toLocalDate().toString();
+            db.execSQL("INSERT OR IGNORE INTO stats_metadata VALUES (1, ?, 1)", new Object[]{day});
+            work.run();
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private void openManual(SQLiteDatabase db, Moment at, int phase, long deadline) {
+        ContentValues row = new ContentValues();
+        row.put("boot", boot);
+        row.put("phase", phase);
+        row.put("started", at.elapsed);
+        row.put("booked", at.elapsed);
+        row.put("deadline", deadline);
+        row.put("wall", at.wall);
+        row.put("zone", at.zone.getId());
+        row.put("active", 1);
+        db.insertOrThrow("manual_spans", null, row);
+    }
+
+    private void advanceManual(SQLiteDatabase db, Moment at, Map<LocalDate, Day> changes) {
+        try (Cursor row = db.rawQuery("SELECT id,boot,phase,started,booked,deadline,wall,zone"
+                + " FROM manual_spans WHERE active=1", null)) {
+            if (!row.moveToFirst()) return;
+            long id = row.getLong(0);
+            int phase = row.getInt(2);
+            long booked = row.getLong(4);
+            long deadline = row.getLong(5);
+            Moment anchor = new Moment(row.getLong(3), row.getLong(6), ZoneId.of(row.getString(7)));
+            if (row.getInt(1) != boot || at.elapsed < booked) {
+                db.execSQL("UPDATE manual_spans SET active=0 WHERE id=?", new Object[]{id});
+                return;
+            }
+            if (!anchor.agreesWith(at)) {
+                db.execSQL("UPDATE manual_spans SET active=0 WHERE id=?", new Object[]{id});
+                if (at.elapsed < deadline) openManual(db, at, phase, deadline);
+                return;
+            }
+            long end = Math.min(at.elapsed, deadline);
+            StatsTimeline.byDay(anchor, booked, end, (day, millis) -> {
+                Day delta = day(changes, day);
+                if (phase == StatsTimeline.STUDY) delta.manualStudy += millis;
+                else delta.rest += millis;
+            });
+            db.execSQL("UPDATE manual_spans SET booked=?, active=? WHERE id=?",
+                    new Object[]{end, end == deadline ? 0 : 1, id});
+        }
+    }
+
+    private void recordSpans(SQLiteDatabase db, Moment at, List<Span> spans, Map<LocalDate, Day> changes) {
+        long checkpoint = 0;
+        try (Cursor row = db.rawQuery("SELECT boot,observed_until FROM tracking_state WHERE id=1", null)) {
+            if (row.moveToFirst() && row.getInt(0) == boot && row.getLong(1) <= at.elapsed) {
+                checkpoint = row.getLong(1);
+            }
+        }
+        long first = Math.max(checkpoint, spans.get(0).start);
+        long last = spans.get(spans.size() - 1).end;
+        if (last <= first) return;
+        List<Manual> manual = new ArrayList<>();
+        try (Cursor rows = db.rawQuery("SELECT started,booked,phase,wall,zone FROM manual_spans"
+                + " WHERE boot=? AND booked>? AND started<? ORDER BY started",
+                new String[]{String.valueOf(boot), String.valueOf(first), String.valueOf(last)})) {
+            while (rows.moveToNext()) {
+                Moment anchor = new Moment(rows.getLong(0), rows.getLong(3), ZoneId.of(rows.getString(4)));
+                manual.add(new Manual(anchor, rows.getLong(1), rows.getInt(2)));
+            }
+        }
+        long consumed = checkpoint;
+        for (Span span : spans) {
+            long start = Math.max(consumed, span.start);
+            if (span.end <= start) continue;
+            StatsTimeline.classify(new Span(start, span.end, span.app), at, manual,
+                    (date, millis, auto, entertainment, replaced) -> {
+                Day delta = day(changes, date);
+                delta.observed += millis;
+                if (auto) delta.autoStudy += millis;
+                if (entertainment) delta.entertainment += millis;
+                if (replaced == StatsTimeline.STUDY) delta.manualStudy -= millis;
+                if (replaced == StatsTimeline.REST) delta.rest -= millis;
+            });
+            consumed = span.end;
+        }
+        db.execSQL("INSERT OR REPLACE INTO tracking_state VALUES (1, ?, ?)", new Object[]{boot, consumed});
+    }
+
+    private static Day day(Map<LocalDate, Day> changes, LocalDate date) {
+        return changes.computeIfAbsent(date, ignored -> new Day());
+    }
+
+    private static void writeDays(SQLiteDatabase db, Map<LocalDate, Day> changes) {
+        for (Map.Entry<LocalDate, Day> entry : changes.entrySet()) {
+            String date = entry.getKey().toString();
+            Day delta = entry.getValue();
+            db.execSQL("INSERT OR IGNORE INTO daily_usage(day) VALUES (?)", new Object[]{date});
+            db.execSQL("UPDATE daily_usage SET manual_study=manual_study+?, auto_study=auto_study+?,"
+                    + " rest=rest+?, entertainment=entertainment+?, observed=observed+? WHERE day=?",
+                    new Object[]{delta.manualStudy, delta.autoStudy, delta.rest, delta.entertainment,
+                            delta.observed, date});
+        }
+    }
+
+    private static Snapshot readDays(SQLiteDatabase db, LocalDate from, LocalDate endExclusive) {
+        LocalDate first = from;
+        try (Cursor metadata = db.rawQuery("SELECT first_day FROM stats_metadata WHERE id=1", null)) {
+            if (metadata.moveToFirst()) first = LocalDate.parse(metadata.getString(0));
+        }
+        Map<LocalDate, Day> days = new LinkedHashMap<>();
+        try (Cursor rows = db.rawQuery("SELECT day,manual_study,auto_study,rest,entertainment,observed"
+                + " FROM daily_usage WHERE day>=? AND day<? ORDER BY day",
+                new String[]{from.toString(), endExclusive.toString()})) {
+            while (rows.moveToNext()) {
+                Day day = new Day();
+                day.manualStudy = rows.getLong(1);
+                day.autoStudy = rows.getLong(2);
+                day.rest = rows.getLong(3);
+                day.entertainment = rows.getLong(4);
+                day.observed = rows.getLong(5);
+                days.put(LocalDate.parse(rows.getString(0)), day);
+            }
+        }
+        return new Snapshot(first, days);
+    }
+
+    static final class Day {
+        long manualStudy;
+        long autoStudy;
+        long rest;
+        long entertainment;
+        long observed;
+
+        long study() { return manualStudy + autoStudy; }
+
+        void add(Day day) {
+            manualStudy += day.manualStudy;
+            autoStudy += day.autoStudy;
+            rest += day.rest;
+            entertainment += day.entertainment;
+            observed += day.observed;
+        }
+    }
+
+    static final class Snapshot {
+        final LocalDate firstDay;
+        final Map<LocalDate, Day> days;
+
+        Snapshot(LocalDate firstDay, Map<LocalDate, Day> days) {
+            this.firstDay = firstDay;
+            this.days = days;
+        }
+    }
+}

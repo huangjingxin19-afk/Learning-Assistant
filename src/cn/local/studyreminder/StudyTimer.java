@@ -16,9 +16,9 @@ public final class StudyTimer extends BroadcastReceiver {
     static final String REST_MINUTES = "restMinutes";
     static final int DEFAULT_STUDY_MINUTES = 25;
     static final int DEFAULT_REST_MINUTES = 5;
-    static final int IDLE = 0;
-    static final int STUDY = 1;
-    static final int REST = 2;
+    static final int IDLE = StatsTimeline.IDLE;
+    static final int STUDY = StatsTimeline.STUDY;
+    static final int REST = StatsTimeline.REST;
     private static final String ALARM = "cn.local.studyreminder.TIMER";
     private static final String EXACT_ACCESS = "android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED";
 
@@ -30,12 +30,15 @@ public final class StudyTimer extends BroadcastReceiver {
     }
 
     private static void setPhase(Context context, int phase, int minutes) {
-        long end = SystemClock.elapsedRealtime() + minutes * 60000L;
+        StatsTimeline.Moment at = StatsTracker.now();
+        long end = at.elapsed + minutes * 60000L;
+        StatsTracker.get(context).phaseChanged(at, phase, end);
         Reminders.prefs(context).edit().putInt(PHASE, phase).putLong(END, end).apply();
         schedule(context, end);
     }
 
     static void stop(Context context) {
+        StatsTracker.get(context).phaseChanged(StatsTracker.now(), IDLE, 0);
         Reminders.prefs(context).edit().remove(PHASE).remove(END).apply();
         context.getSystemService(AlarmManager.class).cancel(pending(context));
     }

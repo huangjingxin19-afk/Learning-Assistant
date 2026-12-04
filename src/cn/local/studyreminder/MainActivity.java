@@ -6,8 +6,12 @@ import android.app.AlarmManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -16,15 +20,20 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
@@ -39,29 +48,63 @@ import java.util.Set;
 import cn.local.studyreminder.AppPicker.Entry;
 
 public final class MainActivity extends Activity {
+    private static final int HOME = 0, RULES = 1, SKY = 2, SETTINGS = 3, FOCUS = 4;
+    private static final int BACKGROUND = 0xfff5f7f4;
+    static final int SURFACE = 0xffffffff;
+    static final int INK = 0xff20352d;
+    static final int MUTED = 0xff597367;
+    static final int GREEN = 0xff285d4e;
+    static final int PALE_GREEN = 0xffddece2;
+    private static final int BORDER = 0xffdbe4dc;
+    private static final int REST_INK = 0xff355d7c;
+    private static final int REST_FILL = 0xffdfeaf4;
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = this::refreshStatus;
     private SharedPreferences prefs;
     private LinearLayout root;
     private TextView autoStatus;
     private TextView timerStatus;
-    private Button monitorButton;
+    private TextView timerPhase;
+    private TextView timerDetail;
+    private LinearLayout timerCard;
+    private int timerColor;
+    private Switch monitorSwitch;
     private Button startStudy;
     private Button endStudy;
-    private Button floatingButton;
+    private Button adjustStudy;
+    private Switch floatingSwitch;
     private TextView groupStatus;
+    private int page = HOME;
+    private boolean editing;
+    private SkyScreen sky;
     private final Map<String, Entry> apps = new LinkedHashMap<>();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = Reminders.prefs(this);
+        sky = new SkyScreen(this, state);
         Reminders.createChannels(this);
+        if (state != null) page = state.getInt("page", HOME);
     }
 
     @Override public void onResume() {
         super.onResume();
         loadApps();
-        render();
+        if (editing) refreshStatus();
+        else render();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("page", page);
+        sky.save(state);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override public void onBackPressed() {
+        if (!editing && page == SKY && sky.back()) return;
+        if (editing || page != HOME) navigate(editing ? RULES : HOME);
+        else super.onBackPressed();
     }
 
     @Override public void onPause() {
@@ -84,54 +127,136 @@ public final class MainActivity extends Activity {
         for (Entry entry : apps.values()) entry.duplicateLabel = counts.get(entry.label) > 1;
     }
 
-    private void render() {
-        handler.removeCallbacks(tick);
-        ScrollView scroll = new ScrollView(this);
-        root = column();
-        scroll.addView(root);
-        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+    private void navigate(int destination) {
+        if (editing) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(
+                getWindow().getDecorView().getWindowToken(), 0);
+        page = destination;
+        render();
+    }
+
+    private LinearLayout screen() {
+        autoStatus = timerStatus = timerPhase = timerDetail = groupStatus = null;
+        timerCard = null;
+        monitorSwitch = floatingSwitch = null;
+        LinearLayout frame = new LinearLayout(this);
+        frame.setOrientation(LinearLayout.VERTICAL);
+        frame.setBackgroundColor(BACKGROUND);
+        frame.setOnApplyWindowInsetsListener((view, insets) -> {
+            android.graphics.Insets safe = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()
+                            | WindowInsets.Type.ime()) : null;
+            view.setPadding(safe == null ? insets.getSystemWindowInsetLeft() : safe.left,
+                    safe == null ? insets.getSystemWindowInsetTop() : safe.top,
+                    safe == null ? insets.getSystemWindowInsetRight() : safe.right,
+                    safe == null ? insets.getSystemWindowInsetBottom() : safe.bottom);
             return insets;
         });
-        setContentView(scroll);
+        setContentView(frame);
+        return frame;
+    }
 
-        heading("学习休息提醒", 26);
-        if (!Reminders.canNotify(this)) button(root, "允许提醒通知", this::requestNotifications);
-        button(root, "发送一条测试提醒", () -> {
-            if (Reminders.canNotify(this)) Reminders.post(this, 22, "测试提醒", "能看到这条消息，说明通知已开启。");
-            else requestNotifications();
-        });
+    private LinearLayout body(LinearLayout frame) {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(false);
+        frame.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout content = column();
+        content.setPadding(dp(20), dp(8), dp(20), dp(20));
+        scroll.addView(content);
+        return content;
+    }
 
-        heading("学习计时", 21);
-        timerStatus = label(root, "");
-        label(root, "看网课、读纸质书或用电脑学习时，手动开始。学习和休息期间暂停 App 使用提醒。");
-        startStudy = button(root, "开始学习", this::studyDialog);
-        endStudy = button(root, "结束本轮", () -> {
+    private void render() {
+        editing = false;
+        LinearLayout frame = screen();
+        TextView title = text(frame, new String[]{"学习休息提醒", "提醒规则", "学习星空", "设置", "专注计时"}[page],
+                24, INK, true);
+        title.setPadding(dp(20), dp(12), dp(20), dp(10));
+        root = body(frame);
+        if (page == HOME) showHome();
+        if (page == RULES) showRules();
+        if (page == SKY) sky.show(root);
+        if (page == SETTINGS) showSettings();
+        if (page == FOCUS) {
+            button(root, "返回首页", () -> navigate(HOME));
+            showTimer();
+        }
+
+        LinearLayout navigation = new LinearLayout(this);
+        navigation.setBackgroundColor(SURFACE);
+        navigation.setPadding(dp(12), dp(5), dp(12), dp(5));
+        frame.addView(navigation);
+        String[] labels = {"首页", "规则", "星空", "设置"};
+        int selected = page == FOCUS ? HOME : page;
+        for (int index = 0; index < labels.length; index++) {
+            final int destination = index;
+            Button tab = control(labels[index], index == selected ? PALE_GREEN : SURFACE, GREEN,
+                    () -> { if (page != destination) navigate(destination); });
+            tab.setPadding(dp(2), dp(9), dp(2), dp(9));
+            tab.setSelected(index == selected);
+            navigation.addView(tab, new LinearLayout.LayoutParams(0, -2, 1));
+        }
+        refreshStatus();
+    }
+
+    private void showHome() {
+        showTimer();
+        groupStatus = row(card(root, SURFACE), null, "娱乐组提醒累计", "", () -> navigate(RULES));
+        autoStatus = row(card(root, SURFACE), null, "后台提醒", "", () -> navigate(SETTINGS));
+    }
+
+    private void showTimer() {
+        LinearLayout timer = card(root, PALE_GREEN);
+        timerCard = timer;
+        timerColor = PALE_GREEN;
+        timerPhase = text(timer, "", 16, GREEN, true);
+        timerStatus = text(timer, "", 58, INK, true);
+        timerStatus.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        timerStatus.setFontFeatureSettings("tnum");
+        if (page == HOME) {
+            timer.setOnClickListener(view -> navigate(FOCUS));
+            timer.setFocusable(false);
+            timerStatus.setOnClickListener(view -> navigate(FOCUS));
+            timerStatus.setFocusable(true);
+        }
+        timerDetail = label(timer, "");
+        startStudy = primary(timer, "开始学习", this::startStudyNow);
+        adjustStudy = button(timer, "调整时长", this::studyDialog);
+        endStudy = button(timer, "结束本轮", () -> {
             StudyTimer.stop(this);
             refreshStatus();
         });
-        floatingButton = button(root, "", this::toggleFloatingButton);
-        label(root, "悬浮按钮可拖动，点一下按上次设置开始学习。");
-        if (Build.VERSION.SDK_INT >= 31 && !getSystemService(AlarmManager.class).canScheduleExactAlarms()) {
-            button(root, "开启锁屏准时提醒（可选）", () -> openSettings(new Intent(
-                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:" + getPackageName()))));
-            label(root, "未开启时，锁屏或省电状态下的学习计时提醒可能延后。");
-        }
+    }
 
-        heading("App 使用提醒", 21);
-        autoStatus = label(root, "");
-        label(root, "单个 App 按连续使用计时。娱乐组按当天合计，离组或锁屏时暂停。");
-        if (!Reminders.hasUsageAccess(this)) {
-            button(root, "授权使用情况访问", () -> openSettings(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)));
+    private void showSettings() {
+        section(root, "后台提醒");
+        LinearLayout background = card(root, SURFACE);
+        monitorSwitch = settingSwitch(background, "后台提醒", this::toggleMonitor);
+        autoStatus = label(background, "");
+        section(root, "学习快捷入口");
+        LinearLayout quick = card(root, SURFACE);
+        floatingSwitch = settingSwitch(quick, "悬浮按钮", this::toggleFloatingButton);
+        label(quick, "可拖动，点一下按首页设置开始学习。");
+        section(root, "通知与权限");
+        LinearLayout permissions = card(root, SURFACE);
+        row(permissions, null, "通知", access(Reminders.canNotify(this)), this::requestNotifications);
+        row(permissions, null, "使用情况访问", access(Reminders.hasUsageAccess(this)), this::requestUsageAccess);
+        row(permissions, null, "显示在其他应用上层", access(Settings.canDrawOverlays(this)),
+                this::requestOverlayPermission);
+        if (Build.VERSION.SDK_INT >= 31) {
+            row(permissions, null, "锁屏准时提醒（可选）",
+                    access(getSystemService(AlarmManager.class).canScheduleExactAlarms()),
+                    () -> openSettings(new Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                            Uri.parse("package:" + getPackageName()))));
         }
-        monitorButton = button(root, "", this::toggleMonitor);
-        button(root, "添加 App 规则", this::pickApp);
-        button(root, "批量设置跳转", this::pickBulkJump);
-        button(root, "设置娱乐组", this::pickGroup);
-        groupStatus = label(root, "");
-        showRules();
-        refreshStatus();
+        button(permissions, "发送测试通知", () -> {
+            if (Reminders.canNotify(this)) Reminders.post(this, 22, "测试提醒", "能看到这条消息，说明通知已开启。");
+            else requestNotifications();
+        });
+    }
+
+    private String access(boolean granted) {
+        return granted ? "已允许" : "未允许 · 前往设置";
     }
 
     private void refreshStatus() {
@@ -139,35 +264,48 @@ public final class MainActivity extends Activity {
         StudyTimer.advanceIfDue(this);
         int phase = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE);
         boolean active = phase != StudyTimer.IDLE;
-        if (active) {
-            long seconds = Math.max(0, (prefs.getLong(StudyTimer.END, 0) - SystemClock.elapsedRealtime() + 999) / 1000);
-            String remaining = String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60);
-            timerStatus.setText((phase == StudyTimer.STUDY ? "学习中 · 剩余 " : "休息中 · 剩余 ") + remaining);
-        } else {
-            timerStatus.setText("计时未开始");
+        if (timerStatus != null) {
+            int fill = phase == StudyTimer.REST ? REST_FILL : PALE_GREEN;
+            if (timerColor != fill) {
+                timerCard.setBackground(rounded(fill, 18));
+                timerColor = fill;
+            }
+            timerPhase.setTextColor(phase == StudyTimer.REST ? REST_INK : GREEN);
+            long seconds = active
+                    ? Math.max(0, (prefs.getLong(StudyTimer.END, 0) - SystemClock.elapsedRealtime() + 999) / 1000)
+                    : studyMinutes() * 60L;
+            timerStatus.setText(String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60));
+            if (page == HOME) timerStatus.setContentDescription(timerStatus.getText() + "，打开专注详情");
+            updateText(timerPhase, phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中" : "学习计时");
+            updateText(timerDetail, active ? "App 使用提醒已暂停"
+                    : "学习 " + studyMinutes() + " 分钟  ·  休息 " + restMinutes() + " 分钟");
+            startStudy.setVisibility(active ? View.GONE : View.VISIBLE);
+            adjustStudy.setVisibility(startStudy.getVisibility());
+            endStudy.setVisibility(active ? View.VISIBLE : View.GONE);
         }
-        startStudy.setVisibility(active ? View.GONE : View.VISIBLE);
-        endStudy.setVisibility(active ? View.VISIBLE : View.GONE);
-        floatingButton.setText(FloatingStudyService.running ? "关闭悬浮按钮" : "开启悬浮按钮");
-        String status = UsageMonitor.running ? (active ? "学习计时期间已暂停" : "后台提醒运行中") : "后台提醒未开启";
-        autoStatus.setText(status);
-        monitorButton.setText(UsageMonitor.running ? "停止后台提醒" : "开启后台提醒");
-        int members = EntertainmentGroup.members(prefs).size();
-        if (members == 0) groupStatus.setText("娱乐组未启用");
-        else {
+        if (floatingSwitch != null) floatingSwitch.setChecked(FloatingStudyService.running);
+        if (monitorSwitch != null) monitorSwitch.setChecked(UsageMonitor.running);
+        if (autoStatus != null) updateText(autoStatus, UsageMonitor.running
+                ? (active ? "学习和休息期间暂停" : "运行中") : "未开启");
+        if (groupStatus != null) {
+            int members = EntertainmentGroup.members(prefs).size();
             long seconds = EntertainmentGroup.progress(prefs, System.currentTimeMillis()).used / 1000;
-            groupStatus.setText(String.format(Locale.SIMPLIFIED_CHINESE,
-                    "娱乐组 · %d 个 App · 今日累计 %d:%02d · 每 %d 分钟提醒",
-                    members, seconds / 60, seconds % 60, EntertainmentGroup.minutes(prefs)));
+            updateText(groupStatus, members == 0 ? "设置娱乐组并合并计时" : String.format(Locale.SIMPLIFIED_CHINESE,
+                    "累计 %d 分 %02d 秒  ·  %d 个 App", seconds / 60, seconds % 60, members));
         }
+        if (page == SKY) sky.refresh();
         handler.postDelayed(tick, 1000);
+    }
+
+    private static void updateText(TextView view, String value) {
+        if (!android.text.TextUtils.equals(view.getText(), value)) view.setText(value);
     }
 
     private void toggleMonitor() {
         Intent service = new Intent(this, UsageMonitor.class);
         if (UsageMonitor.running) stopService(service);
         else if (!Reminders.canNotify(this)) requestNotifications();
-        else if (!Reminders.hasUsageAccess(this)) openSettings(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
+        else if (!Reminders.hasUsageAccess(this)) requestUsageAccess();
         else startForegroundService(service);
         refreshStatus();
     }
@@ -184,6 +322,10 @@ public final class MainActivity extends Activity {
     private void requestOverlayPermission() {
         openSettings(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                 Uri.parse("package:" + getPackageName())));
+    }
+
+    private void requestUsageAccess() {
+        openSettings(new Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS));
     }
 
     private void requestNotifications() {
@@ -211,27 +353,42 @@ public final class MainActivity extends Activity {
     }
 
     private void showRules() {
-        boolean hasRules = false;
-        boolean hasDirectJump = false;
+        primary(root, "添加 App", this::pickApp);
         Set<String> members = EntertainmentGroup.members(prefs);
-        for (String key : prefs.getAll().keySet()) {
-            if (!key.startsWith(Rule.PREFIX)) continue;
-            String pkg = key.substring(Rule.PREFIX.length());
-            Rule rule = Rule.load(prefs, pkg);
-            if (rule == null) continue;
-            hasRules = true;
+        row(card(root, SURFACE), null, "娱乐组", members.isEmpty() ? "尚未设置"
+                : members.size() + " 个 App  ·  每 " + EntertainmentGroup.minutes(prefs) + " 分钟提醒", this::pickGroup);
+        section(root, "App 规则");
+        List<Entry> entries = configuredApps(false);
+        if (entries.isEmpty()) {
+            label(card(root, SURFACE), "还没有 App 规则。添加 App 后，可以设置使用多久提醒你。");
+            return;
+        }
+        button(root, "批量设置跳转", this::pickBulkJump);
+        boolean hasDirectJump = false;
+        LinearLayout study = null;
+        LinearLayout entertainment = null;
+        for (Entry app : entries) {
+            Rule rule = Rule.load(prefs, app.pkg);
             hasDirectJump |= rule.action == Rule.JUMP_NOW;
-            Entry app = entry(pkg);
-            String action = rule.action == Rule.NOTIFY_ONLY ? "" : " · " + Rule.ACTION_LABELS[rule.action];
-            String group = members.contains(pkg) ? " · 娱乐组" : "";
-            button(root, app.label + " · " + (rule.study ? "学习" : "娱乐") + " · "
-                    + rule.minutes + " 分钟" + action + group, () -> ruleDialog(Collections.singletonList(app)));
+            if (rule.study && study == null) study = ruleSection("学习");
+            if (!rule.study && entertainment == null) entertainment = ruleSection("娱乐");
+            String interval = members.contains(app.pkg) ? "娱乐组每 " + EntertainmentGroup.minutes(prefs) + " 分钟"
+                    : "连续 " + rule.minutes + " 分钟";
+            String detail = interval + "  ·  " + Rule.ACTION_LABELS[rule.action];
+            if (rule.studyDuringManualSession) detail += "\n手动学习时计为学习";
+            if (app.duplicateLabel) detail += "\n" + app.pkg;
+            row(rule.study ? study : entertainment, app, app.label, detail,
+                    () -> ruleDialog(Collections.singletonList(app)));
         }
-        if (!hasRules) label(root, "还没有 App 规则。");
         if (hasDirectJump && !Settings.canDrawOverlays(this)) {
-            button(root, "授权显示在其他应用上层", this::requestOverlayPermission);
-            label(root, "直接跳转需要授权。授权前会发通知，点通知可打开学习 App。");
+            row(card(root, SURFACE), null, "授权显示在其他应用上层",
+                    "直接跳转需要授权。授权前仍会发送通知。", this::requestOverlayPermission);
         }
+    }
+
+    private LinearLayout ruleSection(String title) {
+        section(root, title);
+        return card(root, SURFACE);
     }
 
     private void pickApp() {
@@ -253,6 +410,11 @@ public final class MainActivity extends Activity {
             Rule rule = Rule.load(prefs, pkg);
             if (rule != null && (!entertainmentOnly || !rule.study)) entries.add(entry(pkg));
         }
+        java.text.Collator labels = java.text.Collator.getInstance(Locale.SIMPLIFIED_CHINESE);
+        entries.sort((a, b) -> {
+            int name = labels.compare(a.label, b.label);
+            return name == 0 ? a.pkg.compareTo(b.pkg) : name;
+        });
         return entries;
     }
 
@@ -308,47 +470,80 @@ public final class MainActivity extends Activity {
     private void ruleDialog(List<Entry> selected) {
         Entry single = selected.size() == 1 ? selected.get(0) : null;
         Rule saved = single == null ? null : Rule.load(prefs, single.pkg);
-        LinearLayout form = column();
-        label(form, "使用场景");
+        editing = true;
+        LinearLayout frame = screen();
+        Button back = button(frame, "返回规则", () -> navigate(RULES));
+        back.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
+        LinearLayout content = body(frame);
+        text(content, single != null ? single.label : "为 " + selected.size() + " 个 App 添加规则", 25, INK, true);
+        section(content, "计时");
+        LinearLayout timing = card(content, SURFACE);
+        label(timing, "使用场景");
         Spinner type = new Spinner(this);
         ArrayAdapter<String> types = new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_dropdown_item, new String[]{"娱乐 · 到点提醒学习", "学习 · 到点提醒休息"});
         type.setAdapter(types);
         if (saved != null && saved.study) type.setSelection(1);
-        form.addView(type);
-        EditText time = minutes(form, "连续使用时长（分钟）", saved == null ? 20 : saved.minutes);
+        type.setMinimumHeight(dp(48));
+        timing.addView(type);
+        CheckBox dualUse = new CheckBox(this);
+        dualUse.setText("手动学习时计为学习");
+        dualUse.setMinHeight(dp(48));
+        dualUse.setChecked(saved != null && saved.studyDuringManualSession);
+        timing.addView(dualUse);
+        TextView dualUseHint = label(timing, "适用于兼用 App，例如在同一个视频 App 刷视频和上网课。");
+        Runnable showDualUse = () -> {
+            int visibility = type.getSelectedItemPosition() == 0 ? View.VISIBLE : View.GONE;
+            dualUse.setVisibility(visibility);
+            dualUseHint.setVisibility(visibility);
+        };
+        type.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int index, long id) {
+                showDualUse.run();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+        showDualUse.run();
+        boolean grouped = single != null && EntertainmentGroup.members(prefs).contains(single.pkg);
+        if (grouped) label(timing, "当前按娱乐组每 " + EntertainmentGroup.minutes(prefs) + " 分钟提醒。");
+        EditText time = minutes(timing, grouped ? "移出组后的连续使用时长（分钟）" : "连续使用时长（分钟）",
+                saved == null ? 20 : saved.minutes);
+        CheckBox repeat = new CheckBox(this);
+        repeat.setText("如果继续使用，到点再提醒");
+        repeat.setChecked(saved == null || saved.repeat);
+        timing.addView(repeat);
+        section(content, "到点动作");
+        ActionFields action = new ActionFields(card(content, SURFACE), selected, saved, false, repeat);
+        section(content, "提醒文案");
+        LinearLayout copy = card(content, SURFACE);
         EditText message = new EditText(this);
         message.setHint("自定义提醒，留空使用默认提示");
         if (saved != null && !saved.message.equals(defaultMessage(saved.action, saved.study))) {
             message.setText(saved.message);
         }
-        form.addView(message);
-        CheckBox repeat = new CheckBox(this);
-        repeat.setText("如果继续使用，到点再提醒");
-        repeat.setChecked(saved == null || saved.repeat);
-        form.addView(repeat);
-        ActionFields action = new ActionFields(form, selected, saved, false, repeat);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(form);
-        String title = single != null ? single.label : "为 " + selected.size() + " 个 App 添加规则";
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(title).setView(scroll)
-                .setNegativeButton("取消", null).setPositiveButton("保存", null);
-        if (saved != null) builder.setNeutralButton("删除规则", (dialog, which) -> {
+        copy.addView(message);
+        if (saved != null) button(content, "删除规则", () -> new AlertDialog.Builder(this)
+                .setTitle("删除这条规则？").setMessage(single.label).setNegativeButton("取消", null)
+                .setPositiveButton("删除", (dialog, which) -> {
             SharedPreferences.Editor edit = prefs.edit().remove(Rule.PREFIX + single.pkg);
             EntertainmentGroup.remove(prefs, edit, single.pkg);
             edit.apply();
             Reminders.cancelJump(this, single.pkg);
-            render();
-        });
-        AlertDialog dialog = builder.show();
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            navigate(RULES);
+        }).show());
+        LinearLayout footer = column();
+        footer.setPadding(dp(20), dp(5), dp(20), dp(8));
+        footer.setBackgroundColor(SURFACE);
+        frame.addView(footer);
+        primary(footer, "保存", () -> {
             int minutes = readMinutes(time);
             if (minutes == 0 || !action.valid()) return;
             boolean study = type.getSelectedItemPosition() == 1;
             int picked = action.picked();
             String text = message.getText().toString().trim();
             if (text.isEmpty()) text = defaultMessage(picked, study);
-            Rule rule = new Rule(study, minutes, repeat.isChecked(), text, picked, action.targets());
+            Rule rule = new Rule(study, minutes, repeat.isChecked(), text, picked, action.targets(),
+                    dualUse.isChecked());
             SharedPreferences.Editor edit = prefs.edit();
             if (study && single != null) EntertainmentGroup.remove(prefs, edit, single.pkg);
             for (Entry app : selected) {
@@ -356,9 +551,9 @@ public final class MainActivity extends Activity {
                 rule.save(edit, app.pkg);
             }
             edit.apply();
-            dialog.dismiss();
-            render();
+            navigate(RULES);
         });
+        refreshStatus();
     }
 
     private final class ActionFields {
@@ -369,7 +564,7 @@ public final class MainActivity extends Activity {
         ActionFields(LinearLayout form, List<Entry> sources, Rule saved, boolean requireChoice, CheckBox repeat) {
             if (saved != null) chosen.addAll(saved.targets);
             offset = requireChoice ? 1 : 0;
-            label(form, "到点动作");
+            if (requireChoice) label(form, "到点动作");
             action = new Spinner(MainActivity.this);
             List<String> choices = new ArrayList<>();
             if (requireChoice) choices.add("选择到点动作");
@@ -377,10 +572,9 @@ public final class MainActivity extends Activity {
             action.setAdapter(new ArrayAdapter<>(MainActivity.this,
                     android.R.layout.simple_spinner_dropdown_item, choices));
             action.setSelection(saved == null ? 0 : saved.action);
+            action.setMinimumHeight(dp(48));
             form.addView(action);
-            Button target = new Button(MainActivity.this);
-            target.setAllCaps(false);
-            target.setText(targetLabel());
+            Button target = control(targetLabel(), PALE_GREEN, GREEN, null);
             target.setOnClickListener(view -> {
                 List<Entry> destinations = new ArrayList<>(apps.values());
                 for (Entry source : sources) destinations.removeIf(app -> app.pkg.equals(source.pkg));
@@ -433,23 +627,42 @@ public final class MainActivity extends Activity {
     }
 
     private void studyDialog() {
-        if (!Reminders.canNotify(this)) {
-            requestNotifications();
-            return;
-        }
         LinearLayout form = column();
-        EditText work = minutes(form, "学习（分钟）", prefs.getInt(StudyTimer.STUDY_MINUTES, StudyTimer.DEFAULT_STUDY_MINUTES));
-        EditText rest = minutes(form, "休息（分钟）", prefs.getInt(StudyTimer.REST_MINUTES, StudyTimer.DEFAULT_REST_MINUTES));
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("开始一轮学习").setView(form)
-                .setNegativeButton("取消", null).setPositiveButton("开始", null).show();
+        EditText work = minutes(form, "学习（分钟）", studyMinutes());
+        EditText rest = minutes(form, "休息（分钟）", restMinutes());
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("调整学习与休息时长").setView(form)
+                .setNegativeButton("取消", null).setPositiveButton("保存", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             int studyMinutes = readMinutes(work);
             int restMinutes = readMinutes(rest);
             if (studyMinutes == 0 || restMinutes == 0) return;
-            StudyTimer.start(this, studyMinutes, restMinutes);
+            StudyTimer.advanceIfDue(this);
+            if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE) {
+                prefs.edit().putInt(StudyTimer.STUDY_MINUTES, studyMinutes)
+                        .putInt(StudyTimer.REST_MINUTES, restMinutes).apply();
+            } else {
+                Toast.makeText(this, "请结束本轮后再调整时长。", Toast.LENGTH_SHORT).show();
+            }
             dialog.dismiss();
             refreshStatus();
         });
+    }
+
+    private int studyMinutes() {
+        return prefs.getInt(StudyTimer.STUDY_MINUTES, StudyTimer.DEFAULT_STUDY_MINUTES);
+    }
+
+    private int restMinutes() {
+        return prefs.getInt(StudyTimer.REST_MINUTES, StudyTimer.DEFAULT_REST_MINUTES);
+    }
+
+    private void startStudyNow() {
+        if (!Reminders.canNotify(this)) {
+            requestNotifications();
+        } else if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE) {
+            StudyTimer.start(this, studyMinutes(), restMinutes());
+            refreshStatus();
+        }
     }
 
     private EditText minutes(LinearLayout parent, String title, int value) {
@@ -471,7 +684,7 @@ public final class MainActivity extends Activity {
         return 0;
     }
 
-    private int dp(int value) {
+    int dp(int value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
@@ -482,27 +695,113 @@ public final class MainActivity extends Activity {
         return layout;
     }
 
-    private TextView label(LinearLayout parent, String text) {
+    TextView label(LinearLayout parent, String text) {
+        return text(parent, text, 15, MUTED, false);
+    }
+
+    TextView text(LinearLayout parent, String text, int size, int color, boolean bold) {
         TextView view = new TextView(this);
         view.setText(text);
-        view.setTextSize(15);
+        view.setTextSize(size);
+        view.setTextColor(color);
+        if (bold) view.setTypeface(null, Typeface.BOLD);
         parent.addView(view);
         return view;
     }
 
-    private void heading(String text, int size) {
-        TextView title = label(root, text);
-        title.setTextSize(size);
-        title.setTypeface(null, android.graphics.Typeface.BOLD);
-        title.setPadding(0, dp(14), 0, dp(5));
+    private void section(LinearLayout parent, String title) {
+        TextView view = text(parent, title, 16, INK, true);
+        view.setPadding(0, dp(12), 0, dp(3));
+        if (Build.VERSION.SDK_INT >= 28) view.setAccessibilityHeading(true);
+    }
+
+    private GradientDrawable rounded(int fill, int size) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(fill);
+        shape.setCornerRadius(dp(size));
+        return shape;
+    }
+
+    LinearLayout card(LinearLayout parent, int fill) {
+        LinearLayout card = column();
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        GradientDrawable shape = rounded(fill, 20);
+        if (fill == SURFACE) shape.setStroke(dp(1), BORDER);
+        card.setBackground(shape);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        params.bottomMargin = dp(4);
+        parent.addView(card, params);
+        return card;
+    }
+
+    TextView row(LinearLayout parent, Entry app, String title, String detail, Runnable open) {
+        LinearLayout line = new LinearLayout(this);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setMinimumHeight(dp(62));
+        line.setPadding(dp(3), dp(9), dp(3), dp(9));
+        line.setBackground(new RippleDrawable(ColorStateList.valueOf(PALE_GREEN), null, rounded(SURFACE, 10)));
+        line.setOnClickListener(view -> open.run());
+        line.setFocusable(true);
+        if (app != null) {
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(app.launcher == null ? getPackageManager().getDefaultActivityIcon()
+                    : app.launcher.loadIcon(getPackageManager()));
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            LinearLayout.LayoutParams iconSize = new LinearLayout.LayoutParams(dp(36), dp(36));
+            iconSize.rightMargin = dp(12);
+            line.addView(icon, iconSize);
+        }
+        LinearLayout copy = new LinearLayout(this);
+        copy.setOrientation(LinearLayout.VERTICAL);
+        line.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+        text(copy, title, 16, INK, true);
+        TextView summary = text(copy, detail, 14, MUTED, false);
+        TextView arrow = text(line, "›", 23, GREEN, false);
+        arrow.setPadding(dp(10), 0, dp(2), 0);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        parent.addView(line, new LinearLayout.LayoutParams(-1, -2));
+        return summary;
+    }
+
+    private Switch settingSwitch(LinearLayout parent, String title, Runnable change) {
+        Switch view = new Switch(this);
+        view.setText(title);
+        view.setTextSize(16);
+        view.setTextColor(INK);
+        view.setMinimumHeight(dp(52));
+        view.setOnClickListener(button -> change.run());
+        parent.addView(view, new LinearLayout.LayoutParams(-1, -2));
+        return view;
     }
 
     private Button button(LinearLayout parent, String title, Runnable action) {
+        return addButton(parent, title, PALE_GREEN, GREEN, action);
+    }
+
+    private Button primary(LinearLayout parent, String title, Runnable action) {
+        return addButton(parent, title, GREEN, SURFACE, action);
+    }
+
+    private Button addButton(LinearLayout parent, String title, int fill, int foreground, Runnable action) {
+        Button view = control(title, fill, foreground, action);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(8);
+        parent.addView(view, params);
+        return view;
+    }
+
+    Button control(String title, int fill, int foreground, Runnable action) {
         Button view = new Button(this);
         view.setAllCaps(false);
         view.setText(title);
-        view.setOnClickListener(button -> action.run());
-        parent.addView(view);
+        view.setTextSize(15);
+        view.setTextColor(foreground);
+        view.setMinHeight(dp(48));
+        view.setPadding(dp(12), dp(9), dp(12), dp(9));
+        view.setStateListAnimator(null);
+        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x22285d4e), rounded(fill, 12), null));
+        if (action != null) view.setOnClickListener(button -> action.run());
         return view;
     }
 }

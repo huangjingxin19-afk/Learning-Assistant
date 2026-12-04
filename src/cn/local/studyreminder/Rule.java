@@ -17,14 +17,17 @@ final class Rule {
     static final int AFTER_GAME = 2;
     static final String[] ACTION_LABELS = {"仅通知", "直接跳转", "打完再跳"};
     final boolean study;
+    final boolean studyDuringManualSession;
     final int minutes;
     final boolean repeat;
     final String message;
     final int action;
     final List<String> targets;
 
-    Rule(boolean study, int minutes, boolean repeat, String message, int action, List<String> targets) {
+    Rule(boolean study, int minutes, boolean repeat, String message, int action, List<String> targets,
+         boolean studyDuringManualSession) {
         this.study = study;
+        this.studyDuringManualSession = !study && studyDuringManualSession;
         this.minutes = minutes;
         this.repeat = repeat;
         this.message = message;
@@ -49,7 +52,8 @@ final class Rule {
             }
             return new Rule(json.getBoolean("study"), json.getInt("minutes"),
                     json.getBoolean("repeat"), json.getString("message"),
-                    json.optInt("action", NOTIFY_ONLY), targets);
+                    json.optInt("action", NOTIFY_ONLY), targets,
+                    json.optBoolean("studyDuringManualSession", false));
         } catch (JSONException ignored) {
             return null;
         }
@@ -59,7 +63,8 @@ final class Rule {
         try {
             JSONObject json = new JSONObject().put("study", study).put("minutes", minutes)
                     .put("repeat", repeat).put("message", message)
-                    .put("action", action).put("targets", new JSONArray(targets));
+                    .put("action", action).put("targets", new JSONArray(targets))
+                    .put("studyDuringManualSession", studyDuringManualSession);
             editor.putString(PREFIX + pkg, json.toString());
         } catch (JSONException error) {
             throw new IllegalStateException(error);
@@ -67,6 +72,6 @@ final class Rule {
     }
 
     Rule withAction(int action, List<String> targets) {
-        return new Rule(study, minutes, repeat, message, action, targets);
+        return new Rule(study, minutes, repeat, message, action, targets, studyDuringManualSession);
     }
 }

@@ -1,0 +1,102 @@
+package cn.local.studyreminder;
+
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import cn.local.studyreminder.StatsTimeline.Manual;
+import cn.local.studyreminder.StatsTimeline.Moment;
+import cn.local.studyreminder.StatsTimeline.Span;
+
+public final class StatsTimelineTest {
+    private static final long MINUTE = 60000;
+    private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
+
+    public static void main(String[] args) {
+        classifyOverlaps();
+        splitCalendarDays();
+        detectClockChanges();
+        testStarBoundaries();
+        System.out.println("StatsTimeline tests passed.");
+    }
+
+    private static void classifyOverlaps() {
+        Moment zero = new Moment(0, Instant.parse("2026-12-04T02:00:00Z").toEpochMilli(), SHANGHAI);
+        Moment restStart = new Moment(25 * MINUTE, zero.wallAt(25 * MINUTE), SHANGHAI);
+        Manual study = new Manual(zero, 25 * MINUTE, StatsTimeline.STUDY);
+        Manual rest = new Manual(restStart, 30 * MINUTE, StatsTimeline.REST);
+        Totals totals = new Totals(25 * MINUTE, 5 * MINUTE);
+        java.util.List<Manual> manual = Arrays.asList(study, rest);
+        StatsTimeline.classify(new Span(0, 10 * MINUTE, StatsTimeline.DUAL_USE_APP), zero, manual, totals::add);
+        StatsTimeline.classify(new Span(10 * MINUTE, 15 * MINUTE, StatsTimeline.ENTERTAINMENT_APP),
+                zero, manual, totals::add);
+        StatsTimeline.classify(new Span(15 * MINUTE, 24 * MINUTE, StatsTimeline.STUDY_APP), zero, manual, totals::add);
+        StatsTimeline.classify(new Span(24 * MINUTE, 28 * MINUTE, StatsTimeline.DUAL_USE_APP), zero, manual, totals::add);
+        StatsTimeline.classify(new Span(30 * MINUTE, 33 * MINUTE, StatsTimeline.STUDY_APP), zero, manual, totals::add);
+        StatsTimeline.classify(new Span(33 * MINUTE, 35 * MINUTE, StatsTimeline.DUAL_USE_APP), zero,
+                Collections.emptyList(), totals::add);
+        equal(20 * MINUTE, totals.manualStudy);
+        equal(3 * MINUTE, totals.autoStudy);
+        equal(2 * MINUTE, totals.rest);
+        equal(10 * MINUTE, totals.entertainment);
+    }
+
+    private static void splitCalendarDays() {
+        // 23:55 China time, crossing both month and year boundary.
+        Moment midnight = new Moment(0, Instant.parse("2026-12-31T15:55:00Z").toEpochMilli(), SHANGHAI);
+        Map<LocalDate, Long> days = new LinkedHashMap<>();
+        StatsTimeline.byDay(midnight, 0, 12 * MINUTE, days::put);
+        equal(2, days.size());
+        equal(5 * MINUTE, days.get(LocalDate.of(2026, 12, 31)));
+        equal(7 * MINUTE, days.get(LocalDate.of(2027, 1, 1)));
+
+        ZoneId dstZone = ZoneId.of("America/New_York");
+        Moment daylight = new Moment(0, Instant.parse("2026-03-08T05:00:00Z").toEpochMilli(), dstZone);
+        days.clear();
+        StatsTimeline.byDay(daylight, 0, 24 * 60 * MINUTE, days::put);
+        equal(23 * 60 * MINUTE, days.get(LocalDate.of(2026, 3, 8)));
+        equal(60 * MINUTE, days.get(LocalDate.of(2026, 3, 9)));
+    }
+
+    private static void detectClockChanges() {
+        Moment first = new Moment(1000, 10000, SHANGHAI);
+        if (!first.agreesWith(new Moment(2000, 11000, SHANGHAI))) throw new AssertionError("Stable clock");
+        if (first.agreesWith(new Moment(2000, 8000, SHANGHAI))) throw new AssertionError("Clock rollback");
+        if (first.agreesWith(new Moment(2000, 11000, ZoneId.of("UTC")))) throw new AssertionError("Timezone change");
+    }
+
+    private static void testStarBoundaries() {
+        int[] minutes = {0, 29, 30, 31, 60};
+        int[] full = {0, 0, 1, 1, 2};
+        for (int i = 0; i < minutes.length; i++) {
+            equal(full[i], StatsTimeline.fullStars(minutes[i] * MINUTE));
+            float expected = (minutes[i] % 30) / 30f;
+            if (Math.abs(expected - StatsTimeline.partialStar(minutes[i] * MINUTE)) > .00001f) {
+                throw new AssertionError("Partial star at " + minutes[i] + " minutes");
+            }
+        }
+    }
+
+    private static void equal(long expected, long actual) {
+        if (expected != actual) throw new AssertionError("Expected " + expected + ", got " + actual);
+    }
+
+    private static final class Totals {
+        long manualStudy, autoStudy, entertainment, rest;
+
+        Totals(long manualStudy, long rest) {
+            this.manualStudy = manualStudy;
+            this.rest = rest;
+        }
+
+        void add(LocalDate day, long millis, boolean automatic, boolean play, int replacedPhase) {
+            if (automatic) autoStudy += millis;
+            if (play) entertainment += millis;
+            if (replacedPhase == StatsTimeline.STUDY) manualStudy -= millis;
+            if (replacedPhase == StatsTimeline.REST) rest -= millis;
+        }
+    }
+}

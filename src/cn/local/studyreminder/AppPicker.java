@@ -8,6 +8,7 @@ import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -77,17 +78,19 @@ final class AppPicker {
         form.addView(search);
         ListView list = new ListView(activity);
         list.setAdapter(new Rows());
-        form.addView(list, new LinearLayout.LayoutParams(-1, dp(258)));
+        form.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
         TextView empty = new TextView(activity);
         empty.setText("没有匹配的 App");
         empty.setPadding(dp(4), dp(8), 0, dp(8));
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
+        list.setVisibility(shown.isEmpty() ? View.GONE : View.VISIBLE);
         form.addView(empty);
         AlertDialog.Builder builder = new AlertDialog.Builder(activity).setTitle(title)
                 .setView(form).setNegativeButton("取消", null);
         if (multiple) builder.setPositiveButton("下一步", (dialog, which) -> {
             List<Entry> chosen = new ArrayList<>();
             for (Entry entry : all) if (selected.contains(entry.pkg)) chosen.add(entry);
+            dialog.dismiss();
             next.accept(chosen);
         });
         AlertDialog dialog = builder.create();
@@ -114,12 +117,20 @@ final class AppPicker {
                     }
                 }
                 empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
+                list.setVisibility(shown.isEmpty() ? View.GONE : View.VISIBLE);
                 ((BaseAdapter) list.getAdapter()).notifyDataSetChanged();
                 list.setSelection(0);
             }
             @Override public void afterTextChanged(Editable s) {}
         });
+        form.setFocusableInTouchMode(true);
+        form.requestFocus();
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         dialog.show();
+        int height = activity.getResources().getConfiguration().screenHeightDp;
+        int preferred = multiple ? height : Math.min(480, height);
+        dialog.getWindow().setLayout(ViewGroup.LayoutParams.MATCH_PARENT, dp(preferred));
         if (multiple) updateButton(dialog, allowEmpty);
     }
 
@@ -163,7 +174,7 @@ final class AppPicker {
             setMinimumHeight(dp(52));
             setPadding(dp(4), dp(5), dp(4), dp(5));
             icon = new ImageView(activity);
-            icon.setContentDescription("App 图标");
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             addView(icon, new LayoutParams(dp(34), dp(34)));
             LinearLayout labels = new LinearLayout(activity);
             labels.setOrientation(VERTICAL);

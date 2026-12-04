@@ -16,6 +16,9 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
+import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 
@@ -29,6 +32,9 @@ public final class UsageMonitor extends Service {
     private long groupFrom;
     private long lastWall;
     private long lastElapsed;
+    private ZoneId lastZone;
+    private long statsFrom;
+    private boolean statsForegroundKnown;
     private String lastResumed;
     private String foreground;
     private String activity;
@@ -43,6 +49,9 @@ public final class UsageMonitor extends Service {
             foreground = null;
             lastResumed = null;
             groupFrom = System.currentTimeMillis();
+            statsFrom = groupFrom;
+            statsForegroundKnown = false;
+            StatsTracker.get(UsageMonitor.this).recordObservation(StatsTracker.now(), java.util.Collections.emptyList());
             resetSession();
             refresh();
         }
@@ -50,6 +59,7 @@ public final class UsageMonitor extends Service {
     private final SharedPreferences.OnSharedPreferenceChangeListener changes = (settings, key) -> {
         boolean groupBoundary = StudyTimer.PHASE.equals(key) || EntertainmentGroup.MEMBERS.equals(key);
         if (groupBoundary) groupFrom = System.currentTimeMillis();
+        if (key != null && key.startsWith(Rule.PREFIX)) statsFrom = System.currentTimeMillis();
         if (groupBoundary || (key != null && key.equals(Rule.PREFIX + tracked))) {
             resetSession();
             refresh();
@@ -60,6 +70,7 @@ public final class UsageMonitor extends Service {
         super.onCreate();
         prefs = Reminders.prefs(this);
         groupFrom = System.currentTimeMillis();
+        statsFrom = groupFrom;
         prefs.registerOnSharedPreferenceChangeListener(changes);
         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -108,20 +119,29 @@ public final class UsageMonitor extends Service {
             stopSelf();
             return;
         }
-        long wall = System.currentTimeMillis();
-        long elapsed = SystemClock.elapsedRealtime();
+        StatsTimeline.Moment now = StatsTracker.now();
+        long wall = now.wall;
+        long elapsed = now.elapsed;
         // Usage events use wall time. A clock adjustment must not create extra usage.
-        if (lastWall != 0 && Math.abs((wall - lastWall) - (elapsed - lastElapsed)) > 1500) {
+        boolean adjusted = lastWall != 0
+                && Math.abs((wall - lastWall) - (elapsed - lastElapsed)) > StatsTimeline.CLOCK_TOLERANCE_MS;
+        if (adjusted) {
             cursor = 0;
             groupFrom = wall;
         }
+        if (adjusted || (lastZone != null && !lastZone.equals(now.zone))
+                || (lastWall != 0 && elapsed - lastElapsed > StatsTimeline.MAX_POLL_GAP_MS)) {
+            statsFrom = wall;
+            statsForegroundKnown = false;
+        }
         lastWall = wall;
         lastElapsed = elapsed;
+        lastZone = now.zone;
         Set<String> members = EntertainmentGroup.members(prefs);
         EntertainmentProgress progress = members.isEmpty() ? null : EntertainmentGroup.progress(prefs, wall);
         long previousUsed = progress == null ? 0 : progress.used;
         boolean groupReminder = false;
-        readForeground(wall, canInterrupt() ? progress : null, members);
+        readForeground(now, canInterrupt() ? progress : null, members);
         StudyTimer.advanceIfDue(this);
         if (!canInterrupt()) {
             resetSession();
@@ -138,7 +158,8 @@ public final class UsageMonitor extends Service {
         handler.postDelayed(poll, POLL_INTERVAL);
     }
 
-    private void readForeground(long wall, EntertainmentProgress progress, Set<String> members) {
+    private void readForeground(StatsTimeline.Moment now, EntertainmentProgress progress, Set<String> members) {
+        long wall = now.wall;
         long end = wall - 750;
         if (cursor == 0 || cursor > end) {
             foreground = null;
@@ -146,11 +167,25 @@ public final class UsageMonitor extends Service {
             resetSession();
             cursor = end - 5 * 60000L;
         }
-        UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(cursor, end);
+        UsageEvents events;
+        try {
+            events = getSystemService(UsageStatsManager.class).queryEvents(cursor, end);
+        } catch (SecurityException revoked) {
+            events = null;
+        }
         if (events == null) {
             groupFrom = wall;
+            statsFrom = wall;
+            statsForegroundKnown = false;
+            StatsTracker.get(this).recordObservation(now, java.util.Collections.emptyList());
             return;
         }
+        boolean unlocked = isUnlocked();
+        if (!unlocked) {
+            statsFrom = wall;
+            statsForegroundKnown = false;
+        }
+        List<StatsTimeline.Span> observed = new ArrayList<>();
         long segment = cursor;
         cursor = end;
         UsageEvents.Event event = new UsageEvents.Event();
@@ -159,6 +194,7 @@ public final class UsageMonitor extends Service {
             if (progress != null && members.contains(foreground)) {
                 progress.add(Math.max(segment, groupFrom), event.getTimeStamp());
             }
+            if (unlocked) addObservation(observed, now, segment, event.getTimeStamp());
             segment = event.getTimeStamp();
             String pkg = event.getPackageName();
             int type = event.getEventType();
@@ -167,6 +203,7 @@ public final class UsageMonitor extends Service {
                 lastResumed = pkg;
                 foreground = pkg;
                 activity = event.getClassName();
+                if (unlocked) statsForegroundKnown = true;
             } else if (type == UsageEvents.Event.MOVE_TO_BACKGROUND
                     && Objects.equals(foreground, pkg)
                     && Objects.equals(activity, event.getClassName())) {
@@ -176,6 +213,22 @@ public final class UsageMonitor extends Service {
         if (progress != null && members.contains(foreground)) {
             progress.add(Math.max(segment, groupFrom), end);
         }
+        if (unlocked) addObservation(observed, now, segment, end);
+        StatsTracker.get(this).recordObservation(now, observed);
+    }
+
+    private void addObservation(List<StatsTimeline.Span> observed, StatsTimeline.Moment now,
+                                long fromWall, long toWall) {
+        long start = Math.max(fromWall, statsFrom);
+        if (!statsForegroundKnown || start >= toWall) return;
+        Rule current = Rule.load(prefs, foreground);
+        int app = StatsTimeline.UNKNOWN_APP;
+        if (current != null) {
+            app = current.study ? StatsTimeline.STUDY_APP : current.studyDuringManualSession
+                    ? StatsTimeline.DUAL_USE_APP : StatsTimeline.ENTERTAINMENT_APP;
+        }
+        observed.add(new StatsTimeline.Span(now.elapsed + (start - now.wall),
+                now.elapsed + (toWall - now.wall), app));
     }
 
     private boolean checkGroup(EntertainmentProgress progress) {
@@ -233,7 +286,11 @@ public final class UsageMonitor extends Service {
 
     private boolean canInterrupt() {
         return prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE
-                && getSystemService(PowerManager.class).isInteractive()
+                && isUnlocked();
+    }
+
+    private boolean isUnlocked() {
+        return getSystemService(PowerManager.class).isInteractive()
                 && !getSystemService(KeyguardManager.class).isKeyguardLocked();
     }
 

@@ -1,4 +1,5 @@
 /build/
+/outputs/
 /local.properties
 /.gradle/
 /.idea/
