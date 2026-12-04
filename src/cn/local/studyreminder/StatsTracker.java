@@ -105,6 +105,10 @@ final class StatsTracker extends SQLiteOpenHelper {
         fetch(null, db -> readDays(db, from, endExclusive), callback);
     }
 
+    void queryHistory(LocalDate today, Consumer<History> callback) {
+        fetch(null, db -> readHistory(db, today), callback);
+    }
+
     void queryGrowth(Consumer<GrowthStore.Snapshot> callback) {
         fetch(null, growth::read, callback);
     }
@@ -261,6 +265,47 @@ final class StatsTracker extends SQLiteOpenHelper {
                     + " rest=rest+?, entertainment=entertainment+?, observed=observed+? WHERE day=?",
                     new Object[]{delta.manualStudy, delta.autoStudy, delta.rest, delta.entertainment,
                             delta.observed, date});
+        }
+    }
+
+    private static History readHistory(SQLiteDatabase db, LocalDate today) {
+        List<HistoryYear> years = new ArrayList<>();
+        long studyMillis = 0;
+        long learningDays = 0;
+        try (Cursor rows = db.rawQuery("SELECT CAST(substr(day,1,4) AS INTEGER) AS year,"
+                + " SUM(manual_study + auto_study),"
+                + " COUNT(CASE WHEN manual_study + auto_study > 0 THEN 1 END)"
+                + " FROM daily_usage WHERE day<=? GROUP BY year ORDER BY year DESC",
+                new String[]{today.toString()})) {
+            while (rows.moveToNext()) {
+                HistoryYear entry = new HistoryYear(rows.getInt(0), rows.getLong(1), rows.getLong(2));
+                years.add(entry);
+                studyMillis += entry.studyMillis;
+                learningDays += entry.learningDays;
+            }
+        }
+        return new History(studyMillis, learningDays, years);
+    }
+
+    static final class History {
+        final long studyMillis, learningDays;
+        final List<HistoryYear> years;
+
+        History(long studyMillis, long learningDays, List<HistoryYear> years) {
+            this.studyMillis = studyMillis;
+            this.learningDays = learningDays;
+            this.years = years;
+        }
+    }
+
+    static final class HistoryYear {
+        final int year;
+        final long studyMillis, learningDays;
+
+        HistoryYear(int year, long studyMillis, long learningDays) {
+            this.year = year;
+            this.studyMillis = studyMillis;
+            this.learningDays = learningDays;
         }
     }
 

@@ -6,7 +6,8 @@
 - 到点可仅发通知、直接跳转，或等你点「这局结束，去学习」再跳转。可以配置多个学习 App，并在跳转时选择。
 - 小说、短视频和游戏可以共用当天的娱乐计时。切到组外、锁屏或手动学习时暂停，回到娱乐组继续累计。
 - 用悬浮按钮或常驻通知启动学习计时。看网课前可以手动开启学习模式，在学习和休息期间暂停娱乐提醒。
-- 「星空」按日、周、月查看本机记录。只有学习时长会点亮星点，每天累计 30 分钟点亮一颗整星。
+- 「星空」默认打开本年的银河，可切换年份，点星域或月份列表逐级查看月、周、日。只有有学习时长的月份会发光，列表会区分 0 学习、无记录和尚未到达。日视图每累计 30 分钟学习点亮一颗整星。
+- 从年度银河上方进入「累计学习」，查看本机累计学习时长、学习天数和历年时长。点年份可进入对应的年度银河。手动与自动学习合计大于 0 的日期计为一个学习日。
 - 在「星空 → 星座图鉴」选择天鹅座或猎户座培养。首次选择时，已有学习时长会一次性计入该星座。之后可随时切换，结算后的新学习时长计入当时培养的星座。累计 1 小时苏醒、5 小时觉醒、15 小时升华。
 
 ## 开始使用
@@ -27,13 +28,14 @@
 
 也可以设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME` 后直接运行脚本。输出为 `build/study-reminder-unsigned.apk`。要安装自行构建的版本，请使用 SDK 的 `apksigner` 和你自己的密钥签名。
 
-用 JDK 17 可单独运行统计分类、跨天切分、星点换算和成长门槛测试。
+用 JDK 17 可单独运行统计分类、跨天切分、星点换算、成长门槛和年度汇总测试。
 
 ```powershell
 New-Item -ItemType Directory -Force build/tests | Out-Null
-javac -encoding UTF-8 --release 8 -d build/tests src/cn/local/studyreminder/StatsTimeline.java src/cn/local/studyreminder/GrowthRules.java tests/StatsTimelineTest.java tests/GrowthRulesTest.java
+javac -encoding UTF-8 --release 8 -d build/tests src/cn/local/studyreminder/StatsTimeline.java src/cn/local/studyreminder/GrowthRules.java src/cn/local/studyreminder/AnnualStudy.java tests/StatsTimelineTest.java tests/GrowthRulesTest.java tests/AnnualStudyTest.java
 java -cp build/tests cn.local.studyreminder.StatsTimelineTest
 java -cp build/tests cn.local.studyreminder.GrowthRulesTest
+java -cp build/tests cn.local.studyreminder.AnnualStudyTest
 ```
 
 ## 许可证

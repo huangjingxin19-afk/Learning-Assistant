@@ -25,8 +25,9 @@ Run "$tools\aapt2.exe" @('link','--manifest',"$PSScriptRoot\AndroidManifest.xml"
     '-I',$androidJar,'--java',$gen,'-o',$unsigned,$compiled)
 $javaFiles = @(Get-ChildItem "$PSScriptRoot\src", $gen -Recurse -Filter '*.java' | ForEach-Object FullName)
 Run 'javac.exe' (@('-encoding','UTF-8','--release','8','-classpath',$androidJar,'-d',$classes) + $javaFiles)
-$classFiles = @(Get-ChildItem $classes -Recurse -Filter '*.class' | ForEach-Object FullName)
-Run "$tools\d8.bat" (@('--release','--min-api','26','--lib',$androidJar,'--output',$dex) + $classFiles)
+$bytecode = Join-Path $build 'classes.jar'
+Run 'jar.exe' @('--create','--file',$bytecode,'-C',$classes,'.')
+Run "$tools\d8.bat" @('--release','--min-api','26','--lib',$androidJar,'--output',$dex,$bytecode)
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::Open($unsigned, [System.IO.Compression.ZipArchiveMode]::Update)
