@@ -58,7 +58,7 @@ public final class OpenStudyActivity extends Activity {
         return rule != null && rule.action != Rule.NOTIFY_ONLY
                 && rule.action == getIntent().getIntExtra("action", Rule.NOTIFY_ONLY)
                 && rule.targets.equals(requested)
-                && Reminders.prefs(this).getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE;
+                && !StudyTimer.remindersPaused(Reminders.prefs(this));
     }
 
     private void openTarget(String target) {

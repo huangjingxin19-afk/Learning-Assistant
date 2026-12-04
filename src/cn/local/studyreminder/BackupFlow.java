@@ -120,7 +120,7 @@ final class BackupFlow {
     }
 
     private void replace(BackupData backup) {
-        if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) != StudyTimer.IDLE) {
+        if (prefs.contains(StudyTimer.TRANSITION) || prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) != StudyTimer.IDLE) {
             tell("请结束本轮计时后再恢复备份");
             return;
         }

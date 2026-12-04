@@ -243,7 +243,7 @@ final class SkyScreen {
         annualEmptyMessage = activity.label(annualEmpty, "");
         annualEmptyMessage.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
         int request = revision;
-        AnnualGalaxyArt.load(activity.getResources(), R.drawable.sky_year_telescope, width, height, bitmap -> {
+        SkyArt.load(activity.getResources(), R.drawable.sky_year_telescope, width, height, bitmap -> {
             if (revision == request) telescope.setImageBitmap(bitmap);
         });
     }

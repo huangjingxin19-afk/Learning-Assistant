@@ -71,13 +71,13 @@ final class AnnualGalaxyView extends View {
     private void loadArt(int width, int height) {
         if (width <= 0 || height <= 0) return;
         int request = ++revision;
-        AnnualGalaxyArt.load(getResources(), R.drawable.sky_year_background, width, height, image -> {
+        SkyArt.load(getResources(), R.drawable.sky_year_background, width, height, image -> {
             if (request != revision || !isAttachedToWindow()) return;
             background = image;
             invalidate();
         });
         int regionSize = Math.round(56 * density);
-        AnnualGalaxyArt.load(getResources(), R.drawable.sky_year_region, regionSize, regionSize, image -> {
+        SkyArt.load(getResources(), R.drawable.sky_year_region, regionSize, regionSize, image -> {
             if (request != revision || !isAttachedToWindow()) return;
             region = image;
             invalidate();

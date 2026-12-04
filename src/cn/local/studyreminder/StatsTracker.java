@@ -35,7 +35,8 @@ final class StatsTracker extends SQLiteOpenHelper {
     private static StatsTracker instance;
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final int boot;
+    final int boot;
+    private final Context context;
     private final GrowthStore growth;
     private final SharedPreferences prefs;
 
@@ -46,6 +47,7 @@ final class StatsTracker extends SQLiteOpenHelper {
 
     private StatsTracker(Context context) {
         super(context, "usage-history.db", null, 3);
+        this.context = context;
         prefs = Reminders.prefs(context);
         boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
         growth = new GrowthStore(boot);
@@ -178,13 +180,54 @@ final class StatsTracker extends SQLiteOpenHelper {
     }
 
     void phaseChanged(Moment at, int phase, long deadline) {
-        submit(db -> {
-            Map<LocalDate, Day> changes = new LinkedHashMap<>();
-            advanceManual(db, at, changes);
-            db.execSQL("UPDATE manual_spans SET active=0 WHERE active=1");
-            if (phase != StatsTimeline.IDLE) openManual(db, at, phase, deadline);
-            writeDays(db, changes);
+        submit(db -> changeManualPhase(db, at, phase, deadline));
+    }
+
+    void completeTimerTransition(Consumer<Boolean> callback) {
+        writer.execute(() -> {
+            boolean done = false;
+            try {
+                finishTimerTransition(getWritableDatabase());
+                done = true;
+            } catch (RuntimeException error) {
+                Log.e("StudyStats", "Unable to finish timer transition", error);
+            }
+            boolean result = done;
+            main.post(() -> callback.accept(result));
         });
+    }
+
+    private void finishTimerTransition(SQLiteDatabase db) {
+        String pending = prefs.getString(StudyTimer.TRANSITION, null);
+        if (pending == null) return;
+        StudyTimer.TimerChange change = StudyTimer.TimerChange.decode(pending);
+        if (change.boot == boot) transaction(db, change.at, () -> {
+            if (change.phase == StudyTimer.PAUSED) {
+                changeManualPhase(db, change.at, StatsTimeline.IDLE, 0);
+                return;
+            }
+            // A process stop between SQLite and preferences must not re-open an already booked span.
+            try (Cursor row = db.rawQuery("SELECT 1 FROM manual_spans WHERE boot=? AND started=? AND phase=? LIMIT 1",
+                    new String[]{String.valueOf(boot), String.valueOf(change.at.elapsed), String.valueOf(StatsTimeline.STUDY)})) {
+                if (!row.moveToFirst()) changeManualPhase(db, change.at, StatsTimeline.STUDY, change.deadline());
+            }
+        });
+        StudyTimer.finishTransition(context, change, boot);
+    }
+
+    private SQLiteDatabase trackingDatabase() {
+        SQLiteDatabase db = getWritableDatabase();
+        // Live changes are already queued behind earlier writes. Recover interrupted changes before new tracking.
+        if (!StudyTimer.liveTransition()) finishTimerTransition(db);
+        return db;
+    }
+
+    private void changeManualPhase(SQLiteDatabase db, Moment at, int phase, long deadline) {
+        Map<LocalDate, Day> changes = new LinkedHashMap<>();
+        advanceManual(db, at, changes);
+        db.execSQL("UPDATE manual_spans SET active=0 WHERE active=1");
+        if (phase == StatsTimeline.STUDY || phase == StatsTimeline.REST) openManual(db, at, phase, deadline);
+        writeDays(db, changes);
     }
 
     void recordObservation(Moment at, List<Span> spans) {
@@ -217,7 +260,7 @@ final class StatsTracker extends SQLiteOpenHelper {
         writer.execute(() -> {
             T snapshot = null;
             try {
-                SQLiteDatabase db = getWritableDatabase();
+                SQLiteDatabase db = trackingDatabase();
                 transaction(db, at, () -> {
                     Map<LocalDate, Day> changes = new LinkedHashMap<>();
                     advanceManual(db, at, changes);
@@ -239,7 +282,7 @@ final class StatsTracker extends SQLiteOpenHelper {
         Moment submitted = now();
         writer.execute(() -> {
             try {
-                SQLiteDatabase db = getWritableDatabase();
+                SQLiteDatabase db = trackingDatabase();
                 transaction(db, submitted, () -> operation.run(db));
             } catch (RuntimeException error) {
                 Log.e("StudyStats", "Unable to write statistics", error);

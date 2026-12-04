@@ -17,6 +17,7 @@ public final class StatsTimelineTest {
 
     public static void main(String[] args) {
         classifyOverlaps();
+        classifyPauseAcrossMidnight();
         splitCalendarDays();
         detectClockChanges();
         testStarBoundaries();
@@ -59,6 +60,25 @@ public final class StatsTimelineTest {
         StatsTimeline.byDay(daylight, 0, 24 * 60 * MINUTE, days::put);
         equal(23 * 60 * MINUTE, days.get(LocalDate.of(2026, 3, 8)));
         equal(60 * MINUTE, days.get(LocalDate.of(2026, 3, 9)));
+    }
+
+    private static void classifyPauseAcrossMidnight() {
+        Moment start = new Moment(0, Instant.parse("2026-12-31T15:58:00Z").toEpochMilli(), SHANGHAI);
+        Moment resumed = new Moment(4 * MINUTE, start.wallAt(4 * MINUTE), SHANGHAI);
+        java.util.List<Manual> sessions = Arrays.asList(new Manual(start, MINUTE, StatsTimeline.STUDY),
+                new Manual(resumed, 5 * MINUTE, StatsTimeline.STUDY));
+        Map<LocalDate, Long> automatic = new LinkedHashMap<>();
+        StatsTimeline.classify(new Span(0, 5 * MINUTE, StatsTimeline.STUDY_APP), start, sessions,
+                (day, from, end, auto, play, replaced) -> {
+                    if (auto) automatic.merge(day, end - from, Long::sum);
+                });
+        equal(MINUTE, automatic.get(LocalDate.of(2026, 12, 31)));
+        equal(2 * MINUTE, automatic.get(LocalDate.of(2027, 1, 1)));
+        Totals totals = new Totals(2 * MINUTE, 0);
+        StatsTimeline.classify(new Span(MINUTE, 4 * MINUTE, StatsTimeline.DUAL_USE_APP),
+                start, sessions, totals::add);
+        equal(3 * MINUTE, totals.entertainment);
+        equal(2 * MINUTE, totals.manualStudy);
     }
 
     private static void detectClockChanges() {

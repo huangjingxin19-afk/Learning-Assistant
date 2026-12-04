@@ -8,9 +8,16 @@ public final class GrowthRulesTest {
         verifyBoundary(5 * HOUR, GrowthRules.WAKE, GrowthRules.AWAKE);
         verifyBoundary(15 * HOUR, GrowthRules.AWAKE, GrowthRules.ASCEND);
         if (GrowthRules.stage(40 * HOUR) != GrowthRules.ASCEND) throw new AssertionError("Stage overflow");
-        if (GrowthRules.valid(null) || GrowthRules.valid("leo")) throw new AssertionError("Unknown constellation");
-        if (!GrowthRules.valid(GrowthRules.CYGNUS) || !GrowthRules.valid(GrowthRules.ORION)) {
-            throw new AssertionError("Missing constellation");
+        if (GrowthRules.valid(null) || GrowthRules.valid("unknown")) throw new AssertionError("Unknown constellation");
+        GrowthRules.Constellation[] constellations = GrowthRules.Constellation.values();
+        if (constellations.length != 16 || !GrowthRules.valid("cygnus") || !GrowthRules.valid("orion")) {
+            throw new AssertionError("Incomplete constellation catalog");
+        }
+        java.util.Set<String> names = new java.util.HashSet<>();
+        for (GrowthRules.Constellation constellation : constellations) {
+            if (GrowthRules.Constellation.find(constellation.id) != constellation || !names.add(constellation.name)) {
+                throw new AssertionError("Duplicate constellation " + constellation.id);
+            }
         }
         long boundary = GrowthRules.BUCKET_MS;
         if (GrowthRules.bucketEnd(boundary - 1) != boundary

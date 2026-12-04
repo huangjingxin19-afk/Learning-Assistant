@@ -10,16 +10,17 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
-final class AnnualGalaxyArt {
+final class SkyArt {
     private static final ExecutorService DECODER = Executors.newSingleThreadExecutor();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final LruCache<Long, Bitmap> CACHE = new LruCache<Long, Bitmap>(8 * 1024 * 1024) {
         @Override protected int sizeOf(Long key, Bitmap value) { return value.getByteCount(); }
     };
 
-    private AnnualGalaxyArt() {}
+    private SkyArt() {}
 
     static void load(Resources resources, int id, int width, int height, Consumer<Bitmap> callback) {
+        if (id == 0 || width < 1 || height < 1) return;
         DECODER.execute(() -> {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inScaled = false;

@@ -105,13 +105,19 @@ final class GrowthStore {
     }
 
     Snapshot read(SQLiteDatabase db) {
-        return new Snapshot(current(db), readProgress(db, GrowthRules.CYGNUS), readProgress(db, GrowthRules.ORION));
+        Map<String, Progress> progress = new LinkedHashMap<>();
+        try (Cursor rows = db.rawQuery("SELECT constellation,millis,stage FROM growth_progress", null)) {
+            while (rows.moveToNext()) {
+                progress.put(rows.getString(0), new Progress(rows.getLong(1), rows.getInt(2)));
+            }
+        }
+        return new Snapshot(current(db), progress);
     }
 
     private static Progress readProgress(SQLiteDatabase db, String id) {
         try (Cursor row = db.rawQuery("SELECT millis,stage FROM growth_progress WHERE constellation=?",
                 new String[]{id})) {
-            return row.moveToFirst() ? new Progress(row.getLong(0), row.getInt(1)) : new Progress(0, 0);
+            return row.moveToFirst() ? new Progress(row.getLong(0), row.getInt(1)) : Progress.EMPTY;
         }
     }
 
@@ -131,6 +137,7 @@ final class GrowthStore {
     }
 
     static final class Progress {
+        static final Progress EMPTY = new Progress(0, GrowthRules.SLEEP);
         final long millis;
         final int stage;
 
@@ -142,14 +149,13 @@ final class GrowthStore {
 
     static final class Snapshot {
         final String active;
-        final Progress cygnus, orion;
+        private final Map<String, Progress> progress;
 
-        Snapshot(String active, Progress cygnus, Progress orion) {
+        Snapshot(String active, Map<String, Progress> progress) {
             this.active = active;
-            this.cygnus = cygnus;
-            this.orion = orion;
+            this.progress = progress;
         }
 
-        Progress progress(String id) { return GrowthRules.CYGNUS.equals(id) ? cygnus : orion; }
+        Progress progress(String id) { return progress.getOrDefault(id, Progress.EMPTY); }
     }
 }

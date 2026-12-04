@@ -1,6 +1,7 @@
 package cn.local.studyreminder;
 
 import android.app.Notification;
+import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
@@ -53,7 +54,10 @@ public final class FloatingStudyService extends Service {
     private Button button;
     private Edge edge;
     private final SharedPreferences.OnSharedPreferenceChangeListener changes = (settings, key) -> {
-        if (StudyTimer.PHASE.equals(key)) displayPhase();
+        if (StudyTimer.PHASE.equals(key)) {
+            displayPhase();
+            getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, shortcutNotification());
+        }
     };
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -70,12 +74,8 @@ public final class FloatingStudyService extends Service {
         }
         if (running) return START_NOT_STICKY;
         Reminders.createChannels(this);
-        startForeground(NOTIFICATION_ID, Reminders.notification(this, Reminders.STATUS,
-                "学习悬浮按钮已开启", "在其他 App 里也可以开始学习计时")
-                .addAction(new Notification.Action.Builder(null, "开始学习", serviceAction(START_STUDY)).build())
-                .addAction(new Notification.Action.Builder(null, "关闭悬浮按钮", serviceAction(STOP)).build())
-                .setOngoing(true).build());
         prefs = Reminders.prefs(this);
+        startForeground(NOTIFICATION_ID, shortcutNotification());
         Context overlay = this;
         if (Build.VERSION.SDK_INT >= 30) {
             Display display = getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
@@ -102,6 +102,16 @@ public final class FloatingStudyService extends Service {
     private PendingIntent serviceAction(String action) {
         return PendingIntent.getService(this, 0, new Intent(this, FloatingStudyService.class)
                 .setAction(action), PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    private Notification shortcutNotification() {
+        boolean paused = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.PAUSED;
+        return Reminders.notification(this, Reminders.STATUS, "学习悬浮按钮已开启",
+                paused ? "本轮学习已暂停" : "在其他 App 里也可以开始学习计时")
+                .addAction(new Notification.Action.Builder(null, paused ? "继续学习" : "开始学习",
+                        serviceAction(START_STUDY)).build())
+                .addAction(new Notification.Action.Builder(null, "关闭悬浮按钮", serviceAction(STOP)).build())
+                .setOngoing(true).build();
     }
 
     private void createButton(Context overlay) {
@@ -156,12 +166,19 @@ public final class FloatingStudyService extends Service {
             return;
         }
         int phase = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE);
-        button.setText(phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中" : "开始学习");
+        button.setText(phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中"
+                : phase == StudyTimer.PAUSED ? "继续学习" : "开始学习");
     }
 
     private void startStudy() {
         StudyTimer.advanceIfDue(this);
-        if (prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) != StudyTimer.IDLE) {
+        if (prefs.contains(StudyTimer.TRANSITION)) return;
+        int phase = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE);
+        if (phase == StudyTimer.PAUSED) {
+            StudyTimer.resume(this);
+            return;
+        }
+        if (phase != StudyTimer.IDLE) {
             Toast.makeText(this, "本轮计时仍在进行", Toast.LENGTH_SHORT).show();
             return;
         }

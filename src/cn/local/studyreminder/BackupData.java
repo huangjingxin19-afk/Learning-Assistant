@@ -4,6 +4,8 @@ import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import java.time.LocalDate;
+import java.util.EnumMap;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
@@ -12,23 +14,25 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.json.JSONTokener;
+import cn.local.studyreminder.GrowthRules.Constellation;
 
 final class BackupData {
     static final String PENDING = "backupRestorePending";
     private static final String FORMAT = "cn.local.studyreminder.backup";
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+    private static final Constellation[] LEGACY = {Constellation.CYGNUS, Constellation.ORION};
     private static final String[] MINUTE_KEYS = {StudyTimer.STUDY_MINUTES, StudyTimer.REST_MINUTES,
             EntertainmentGroup.MINUTES, DailyGoal.MINUTES};
-    private static final String[] CONSTELLATIONS = {GrowthRules.CYGNUS, GrowthRules.ORION};
 
     final JSONObject file, settings;
     final JSONArray days;
-    private final JSONObject growth;
+    private final Map<Constellation, GrowthStore.Progress> progress = new EnumMap<>(Constellation.class);
     private final String firstDay, selected;
 
     private BackupData(JSONObject file) throws JSONException {
         this.file = file;
-        if (!FORMAT.equals(file.getString("format")) || integer(file.get("version")) != VERSION) {
+        long version = integer(file.get("version"));
+        if (!FORMAT.equals(file.getString("format")) || (version != 1 && version != VERSION)) {
             throw new JSONException("Unsupported backup");
         }
         firstDay = date(file.get("firstDay"));
@@ -44,17 +48,24 @@ final class BackupData {
                 total = Math.addExact(total, millis);
             }
         }
-        growth = file.getJSONObject("growth");
+        JSONObject growth = file.getJSONObject("growth");
+        Constellation[] entries = version == 1 ? LEGACY : Constellation.values();
+        if (!growth.has("selected") || growth.length() != entries.length + 1) {
+            throw new JSONException("Unexpected constellation data");
+        }
         selected = growth.isNull("selected") ? null : growth.getString("selected");
-        if (selected != null && !GrowthRules.valid(selected)) throw new JSONException("Invalid constellation");
-        for (String id : CONSTELLATIONS) {
-            JSONArray entry = growth.getJSONArray(id);
+        for (Constellation constellation : entries) {
+            JSONArray entry = growth.getJSONArray(constellation.id);
             long millis = integer(entry.get(0));
             long stage = integer(entry.get(1));
             if (entry.length() != 2 || millis == Long.MIN_VALUE || stage < GrowthRules.stage(millis)
                     || stage > GrowthRules.ASCEND || (selected == null && (millis != 0 || stage != 0))) {
                 throw new JSONException("Invalid growth data");
             }
+            progress.put(constellation, new GrowthStore.Progress(millis, (int) stage));
+        }
+        if (selected != null && !progress.containsKey(Constellation.find(selected))) {
+            throw new JSONException("Invalid selected constellation");
         }
         settings = file.getJSONObject("settings");
         validateSettings(settings);
@@ -104,15 +115,16 @@ final class BackupData {
         }
         JSONObject growth = new JSONObject().put("selected",
                 snapshot.active == null ? JSONObject.NULL : snapshot.active);
-        for (String id : CONSTELLATIONS) {
-            GrowthStore.Progress progress = snapshot.progress(id);
-            long millis = progress.millis;
-            // Export net progress at the snapshot time without settling live correction buckets.
-            try (Cursor row = db.rawQuery("SELECT COALESCE(SUM(delta),0) FROM growth_pending WHERE constellation=?",
-                    new String[]{id})) {
-                if (row.moveToFirst()) millis = Math.addExact(millis, row.getLong(0));
-            }
-            growth.put(id, new JSONArray().put(millis).put(Math.max(progress.stage, GrowthRules.stage(millis))));
+        // Export net progress at the snapshot time without settling live correction buckets.
+        Map<String, Long> pending = new HashMap<>();
+        try (Cursor rows = db.rawQuery("SELECT constellation,SUM(delta) FROM growth_pending GROUP BY constellation", null)) {
+            while (rows.moveToNext()) pending.put(rows.getString(0), rows.getLong(1));
+        }
+        for (Constellation constellation : Constellation.values()) {
+            GrowthStore.Progress progress = snapshot.progress(constellation.id);
+            long millis = Math.addExact(progress.millis, pending.getOrDefault(constellation.id, 0L));
+            growth.put(constellation.id,
+                    new JSONArray().put(millis).put(Math.max(progress.stage, GrowthRules.stage(millis))));
         }
         JSONObject settings = new JSONObject();
         Map<String, ?> saved = prefs.getAll();
@@ -144,10 +156,10 @@ final class BackupData {
             for (int j = 0; j < values.length; j++) values[j] = row.get(j);
             db.execSQL("INSERT INTO daily_usage VALUES(?,?,?,?,?,?)", values);
         }
-        for (String id : CONSTELLATIONS) {
-            JSONArray progress = growth.getJSONArray(id);
+        for (Map.Entry<Constellation, GrowthStore.Progress> entry : progress.entrySet()) {
+            GrowthStore.Progress value = entry.getValue();
             db.execSQL("INSERT INTO growth_progress VALUES(?,?,?)",
-                    new Object[]{id, progress.getLong(0), progress.getInt(1)});
+                    new Object[]{entry.getKey().id, value.millis, value.stage});
         }
         if (selected != null) {
             db.execSQL("INSERT INTO growth_selections(boot,elapsed,constellation) VALUES(?,?,?)",

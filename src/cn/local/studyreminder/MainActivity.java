@@ -60,8 +60,12 @@ public final class MainActivity extends Activity {
     private static final int REST_INK = 0xff355d7c;
     private static final int REST_FILL = 0xffdfeaf4;
 
+    private boolean resumed;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable tick = this::refreshStatus;
+    private final SharedPreferences.OnSharedPreferenceChangeListener timerChanges = (settings, key) -> {
+        if (resumed && (StudyTimer.PHASE.equals(key) || StudyTimer.TRANSITION.equals(key))) handler.post(tick);
+    };
     private SharedPreferences prefs;
     private LinearLayout root;
     private TextView autoStatus;
@@ -74,6 +78,8 @@ public final class MainActivity extends Activity {
     private Switch monitorSwitch;
     private Button startStudy;
     private Button endStudy;
+    private Button pauseStudy;
+    private Button resumeStudy;
     private Button adjustStudy;
     private Switch floatingSwitch;
     private TextView groupStatus;
@@ -96,6 +102,8 @@ public final class MainActivity extends Activity {
 
     @Override public void onResume() {
         super.onResume();
+        resumed = true;
+        prefs.registerOnSharedPreferenceChangeListener(timerChanges);
         loadApps();
         if (backup.recoverIfNeeded()) return;
         if (editing) refreshStatus();
@@ -115,7 +123,9 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onPause() {
+        resumed = false;
         handler.removeCallbacks(tick);
+        prefs.unregisterOnSharedPreferenceChangeListener(timerChanges);
         super.onPause();
     }
 
@@ -244,6 +254,8 @@ public final class MainActivity extends Activity {
         timerDetail = label(timer, "");
         startStudy = primary(timer, "开始学习", this::startStudyNow);
         adjustStudy = button(timer, "调整时长", this::studyDialog);
+        pauseStudy = button(timer, "暂停学习", () -> StudyTimer.pause(this));
+        resumeStudy = primary(timer, "继续学习", () -> StudyTimer.resume(this));
         endStudy = button(timer, "结束本轮", () -> {
             StudyTimer.stop(this);
             refreshStatus();
@@ -291,28 +303,38 @@ public final class MainActivity extends Activity {
         StudyTimer.advanceIfDue(this);
         int phase = prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE);
         boolean active = phase != StudyTimer.IDLE;
+        boolean paused = phase == StudyTimer.PAUSED;
+        boolean changing = prefs.contains(StudyTimer.TRANSITION);
+        boolean remindersPaused = StudyTimer.remindersPaused(prefs);
         if (timerStatus != null) {
-            int fill = phase == StudyTimer.REST ? REST_FILL : PALE_GREEN;
+            int fill = phase == StudyTimer.REST ? REST_FILL : paused ? SURFACE : PALE_GREEN;
             if (timerColor != fill) {
                 timerCard.setBackground(rounded(fill, 18));
                 timerColor = fill;
             }
             timerPhase.setTextColor(phase == StudyTimer.REST ? REST_INK : GREEN);
             long seconds = active
-                    ? Math.max(0, (prefs.getLong(StudyTimer.END, 0) - SystemClock.elapsedRealtime() + 999) / 1000)
+                    ? (StudyTimer.remainingMillis(prefs) + 999) / 1000
                     : studyMinutes() * 60L;
-            timerStatus.setText(String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60));
+            updateText(timerStatus, String.format(Locale.ROOT, "%02d:%02d", seconds / 60, seconds % 60));
             if (page == HOME) timerStatus.setContentDescription(timerStatus.getText() + "，打开专注详情");
-            updateText(timerPhase, phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中" : "学习计时");
-            updateText(timerDetail, active ? "App 使用提醒已暂停"
+            updateText(timerPhase, phase == StudyTimer.STUDY ? "学习中" : phase == StudyTimer.REST ? "休息中"
+                    : paused ? "学习已暂停" : "学习计时");
+            updateText(timerDetail, changing ? "正在保存计时状态…" : paused ? "已保留剩余时间"
+                    : remindersPaused ? "App 使用提醒已暂停"
                     : "学习 " + studyMinutes() + " 分钟  ·  休息 " + restMinutes() + " 分钟");
             startStudy.setVisibility(active ? View.GONE : View.VISIBLE);
             adjustStudy.setVisibility(startStudy.getVisibility());
+            pauseStudy.setVisibility(phase == StudyTimer.STUDY ? View.VISIBLE : View.GONE);
+            resumeStudy.setVisibility(paused ? View.VISIBLE : View.GONE);
             endStudy.setVisibility(active ? View.VISIBLE : View.GONE);
+            pauseStudy.setEnabled(!changing);
+            resumeStudy.setEnabled(!changing);
+            endStudy.setEnabled(!changing);
         }
         if (floatingSwitch != null) floatingSwitch.setChecked(FloatingStudyService.running);
         if (monitorSwitch != null) monitorSwitch.setChecked(UsageMonitor.running);
-        if (autoStatus != null) updateText(autoStatus, monitorStatus(active));
+        if (autoStatus != null) updateText(autoStatus, monitorStatus(remindersPaused));
         if (monitorSample != null) {
             long last = UsageMonitor.lastSuccessfulSample;
             updateText(monitorSample, last == 0 ? "本次运行还没有成功读取使用事件"

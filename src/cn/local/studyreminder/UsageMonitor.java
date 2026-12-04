@@ -310,8 +310,7 @@ public final class UsageMonitor extends Service {
     }
 
     private boolean canInterrupt() {
-        return prefs.getInt(StudyTimer.PHASE, StudyTimer.IDLE) == StudyTimer.IDLE
-                && isUnlocked();
+        return !StudyTimer.remindersPaused(prefs) && isUnlocked();
     }
 
     private boolean isUnlocked() {
