@@ -34,6 +34,37 @@ final class StatsTimeline {
         }
     }
 
+    static final class ObservationWindow {
+        private Moment previous;
+        private long cutoff;
+        private boolean foregroundKnown;
+
+        // A wall-clock jump also requires restarting the platform event query.
+        boolean begin(Moment now) {
+            Moment last = previous;
+            previous = now;
+            if (last == null) return false;
+            boolean clockChanged = Math.abs(now.wall - last.wallAt(now.elapsed)) > CLOCK_TOLERANCE_MS;
+            if (clockChanged || !last.zone.equals(now.zone) || now.elapsed - last.elapsed > MAX_POLL_GAP_MS) {
+                invalidate(now.wall);
+            }
+            return clockChanged;
+        }
+
+        void invalidate(long wall) {
+            cutoff = wall;
+            foregroundKnown = false;
+        }
+
+        void observeForeground() { foregroundKnown = true; }
+
+        boolean foregroundKnown() { return foregroundKnown; }
+
+        long start(long from, long end) {
+            return foregroundKnown ? Math.max(from, cutoff) : end;
+        }
+    }
+
     static final class Span {
         final long start;
         final long end;

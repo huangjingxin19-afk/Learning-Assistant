@@ -21,6 +21,7 @@ public final class StatsTimelineTest {
         keepBookedTimeWhenEntertainmentReplacesStudy();
         splitCalendarDays();
         detectClockChanges();
+        resumeObservationAfterPollGap();
         testStarBoundaries();
         System.out.println("StatsTimeline tests passed.");
     }
@@ -87,6 +88,39 @@ public final class StatsTimelineTest {
         if (!first.agreesWith(new Moment(2000, 11000, SHANGHAI))) throw new AssertionError("Stable clock");
         if (first.agreesWith(new Moment(2000, 8000, SHANGHAI))) throw new AssertionError("Clock rollback");
         if (first.agreesWith(new Moment(2000, 11000, ZoneId.of("UTC")))) throw new AssertionError("Timezone change");
+    }
+
+    private static void resumeObservationAfterPollGap() {
+        StatsTimeline.ObservationWindow window = new StatsTimeline.ObservationWindow();
+        long wall = Instant.parse("2026-12-04T02:00:00Z").toEpochMilli();
+        window.invalidate(wall);
+        window.begin(new Moment(0, wall, SHANGHAI));
+        window.observeForeground();
+        long limit = StatsTimeline.MAX_POLL_GAP_MS;
+        window.begin(new Moment(limit, wall + limit, SHANGHAI));
+        equal(wall, window.start(wall, wall + limit));
+
+        long gap = 2 * limit + 1;
+        if (window.begin(new Moment(gap, wall + gap, SHANGHAI))) throw new AssertionError("No clock jump");
+        if (window.foregroundKnown()) throw new AssertionError("Trusted stale foreground after gap");
+        long after = wall + gap + 2500;
+        equal(after, window.start(wall + limit, after));
+        window.observeForeground();
+        equal(wall + gap, window.start(wall + limit, after));
+        equal(wall + gap + 1000, window.start(wall + gap + 1000, after));
+
+        if (window.begin(new Moment(gap + 2500, after, ZoneId.of("UTC")))) {
+            throw new AssertionError("Zone change should retain the platform query cursor");
+        }
+        if (window.foregroundKnown()) throw new AssertionError("Trusted old foreground after zone change");
+        window.observeForeground();
+        long rollback = after - MINUTE;
+        if (!window.begin(new Moment(gap + 5000, rollback, ZoneId.of("UTC")))) {
+            throw new AssertionError("Clock rollback should restart the platform query");
+        }
+        if (window.foregroundKnown()) throw new AssertionError("Trusted old foreground after clock rollback");
+        window.observeForeground();
+        equal(rollback, window.start(rollback - 3000, rollback + 1000));
     }
 
     private static void keepBookedTimeWhenEntertainmentReplacesStudy() {
